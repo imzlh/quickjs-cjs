@@ -425,6 +425,13 @@ if (NOT WIN32)
     set_target_properties(qjs_exe PROPERTIES ENABLE_EXPORTS TRUE)
 endif()
 
+if(BUILD_TESTING)
+    add_test(NAME module_tla_dependency_reimport
+        COMMAND $<TARGET_FILE:qjs_exe> -m
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/module-async-evaluation-flag.js)
+    set_tests_properties(module_tla_dependency_reimport PROPERTIES TIMEOUT 10)
+endif()
+
 # WASI Reactor
 #
 

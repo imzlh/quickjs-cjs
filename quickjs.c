@@ -33464,6 +33464,12 @@ int JS_FinishDynamicImport(JSContext *ctx, JSValue token, JSValue promise,
 
 static void js_set_module_evaluated(JSContext *ctx, JSModuleDef *m)
 {
+    /* [[AsyncEvaluation]] describes a pending dependency chain.  A module
+     * without TLA that waited on one is executed synchronously from
+     * exec_list and reaches here with the flag still set; leaving it set
+     * makes every later importer register as an async parent of a module
+     * that will never notify again, so its promise never settles. */
+    m->async_evaluation = false;
     m->status = JS_MODULE_STATUS_EVALUATED;
     if (!JS_IsUndefined(m->promise)) {
         JSValue ret_val;
