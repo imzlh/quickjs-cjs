@@ -1338,7 +1338,9 @@ typedef enum JSPromiseHookType {
     JS_PROMISE_HOOK_INIT,     // emitted when a new promise is created
     JS_PROMISE_HOOK_BEFORE,   // runs right before promise.then is invoked
     JS_PROMISE_HOOK_AFTER,    // runs right after promise.then is invoked
-    JS_PROMISE_HOOK_RESOLVE,  // not emitted for rejected promises
+    /* circu.js fork: also emitted for rejected promises (V8 'settled' parity;
+     * upstream only emits it for fulfilled promises). */
+    JS_PROMISE_HOOK_RESOLVE,
 } JSPromiseHookType;
 
 // parent_promise is only passed in when type == JS_PROMISE_HOOK_INIT and
