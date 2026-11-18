@@ -666,6 +666,9 @@ typedef enum {
     JS_WEAK_REF_KIND_MAP,
     JS_WEAK_REF_KIND_WEAK_REF,
     JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY,
+    /* A FinalizationRegistry unregister token. Tracked like a weak ref so the
+     * token can die first; the entry then stops matching unregister(). */
+    JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN,
 } JSWeakRefKindEnum;
 
 typedef struct JSWeakRefRecord {
@@ -65423,7 +65426,12 @@ typedef struct JSFinRecEntry {
     struct list_head link;
     JSValueConst target;
     JSValue held_val;
+    /* Weak: the unregister token must not keep itself alive (a registration may
+     * use its own target as the token, and then a strong reference here makes
+     * the pair immortal). A NULL token_weak means "the token was collected, so
+     * unregister() can never match it again". */
     JSValue token;
+    JSWeakRefRecord *token_weak;
     JSValue cb;
     JSContext *ctx;
 } JSFinRecEntry;
@@ -65450,10 +65458,38 @@ static void delete_finrec_weakref(JSRuntime *rt, JSFinRecEntry *fre)
     js_free_rt(rt, wr);
 }
 
+/* Detach the entry's unregister-token record, if the token is still alive
+ * (a dead token's record was already detached by reset_weak_ref). The token
+ * value itself is held weakly, so no value is released here. */
+static void delete_finrec_token_weakref(JSRuntime *rt, JSFinRecEntry *fre)
+{
+    JSWeakRefRecord **pwr, *wr;
+
+    if (!fre->token_weak)
+        return;
+    pwr = get_first_weak_ref(fre->token);
+    for(;;) {
+        wr = *pwr;
+        assert(wr != NULL);
+        if (wr == fre->token_weak)
+            break;
+        pwr = &wr->next_weak_ref;
+    }
+    *pwr = wr->next_weak_ref;
+    js_free_rt(rt, wr);
+    fre->token_weak = NULL;
+    fre->token = JS_UNDEFINED;
+}
+
 static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
 {
+    /* The token record must go before the held value: freeing it can re-enter
+       the registry machinery, which must never find a record still pointing at
+       this entry. */
+    delete_finrec_token_weakref(rt, fre);
     JS_FreeValueRT(rt, fre->held_val);
-    JS_FreeValueRT(rt, fre->token);
+    /* fre->token is borrowed (held via the weak record) and is already
+       detached; fre->target likewise. */
     JS_FreeValueRT(rt, fre->cb);
     JS_FreeContext(fre->ctx);
     js_free_rt(rt, fre);
@@ -65491,7 +65527,9 @@ static void js_finrec_mark(JSRuntime *rt, JSValueConst val,
         list_for_each(el, &frd->entries) {
             JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
             JS_MarkValue(rt, fre->held_val, mark_func);
-            JS_MarkValue(rt, fre->token, mark_func);
+            /* fre->token is deliberately not marked: the unregister token is
+             * held weakly, so a registration may use its own target as the
+             * token without pinning the pair forever. */
             JS_MarkValue(rt, fre->cb, mark_func);
             mark_func(rt, &fre->ctx->header);
         }
@@ -65550,15 +65588,33 @@ static JSValue js_finrec_register(JSContext *ctx, JSValueConst this_val,
         js_free(ctx, fre);
         return JS_EXCEPTION;
     }
+    JSWeakRefRecord *token_wr = NULL;
+    if (!JS_IsUndefined(token)) {
+        token_wr = js_malloc(ctx, sizeof(*token_wr));
+        if (!token_wr) {
+            js_free(ctx, wr);
+            js_free(ctx, fre);
+            return JS_EXCEPTION;
+        }
+    }
     fre->cb = js_dup(frd->cb);
     fre->ctx = JS_DupContext(frd->ctx);
     fre->target = target;
     fre->held_val = js_dup(held_val);
-    fre->token = js_dup(token);
+    /* Not duplicated: the entry holds the token weakly. The raw value is only
+     * ever compared with js_same_value while the weak record is still linked,
+     * i.e. while the token is provably alive. */
+    fre->token = token;
+    fre->token_weak = token_wr;
     list_add_tail(&fre->link, &frd->entries);
     wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY;
     wr->u.fin_rec_entry = fre;
     insert_weakref_record(target, wr);
+    if (token_wr) {
+        token_wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN;
+        token_wr->u.fin_rec_entry = fre;
+        insert_weakref_record(token, token_wr);
+    }
 
     return JS_UNDEFINED;
 }
@@ -65684,6 +65740,14 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             fre = wr->u.fin_rec_entry;
             list_del(&fre->link);
             break;
+        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
+            fre = wr->u.fin_rec_entry;
+            /* The token died. Detach it from the entry: the target may still be
+             * live, so the entry keeps running and simply becomes unmatchable by
+             * unregister(). The value is borrowed, so it is cleared, not freed. */
+            fre->token_weak = NULL;
+            fre->token = JS_UNDEFINED;
+            break;
         default:
             abort();
         }
@@ -65733,6 +65797,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             js_finrec_free(rt, fre);
             break;
         }
+        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
+            /* Detached already in the first pass; nothing owns wr->u here. */
+            break;
         default:
             abort();
         }
