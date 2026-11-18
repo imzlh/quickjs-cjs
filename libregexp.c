@@ -1215,7 +1215,10 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '^':
     case '`':
     case '~':
-        if (s->unicode_sets && p[1] == c) {
+        /* ClassSetReservedDoublePunctuator only applies inside a class set;
+           outside one these are plain characters ('a&&b' is a valid v-mode
+           pattern, only '[a!!b]' is not). */
+        if (inclass && s->unicode_sets && p[1] == c) {
             /* forbidden double characters */
             return re_parse_error(s, "invalid class set operation in regular expression");
         }
@@ -1230,7 +1233,11 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '/':
     case '-':
     case '|':
-        if (s->unicode_sets) {
+        /* Same scoping rule: ClassSetSyntaxCharacter is a class-set
+           restriction. Outside a class '-' is a literal ('/-a$/v' and
+           '/x-y/v' are valid), and the brackets/braces/paren/pipe are
+           either group or class syntax handled by the caller. */
+        if (inclass && s->unicode_sets) {
             /* invalid characters in unicode sets */
             return re_parse_error(s, "invalid character in class in regular expression");
         }
