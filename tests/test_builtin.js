@@ -7,21 +7,24 @@ function test_exception_source_pos()
     var e;
 
     try {
-        throw new Error(""); // line 10, column 19
+        // The fork anchors `new` at the keyword so transformed stacks point at
+        // the expression start before sourcemap mapping; upstream points at
+        // the callee (column 19).
+        throw new Error(""); // line 13, column 15
     } catch(_e) {
         e = _e;
     }
 
-    assert(e.stack.includes("test_builtin.js:10:19"));
+    assert(e.stack.includes("test_builtin.js:13:15"));
 }
 
 // Keep this at the top; it tests source positions.
-function test_function_source_pos() // line 19, column 1
+function test_function_source_pos() // line 22, column 1
 {
-    function inner() {} // line 21, column 5
+    function inner() {} // line 24, column 5
     var f = eval("function f() {} f");
-    assert(`${test_function_source_pos.lineNumber}:${test_function_source_pos.columnNumber}`, "19:1");
-    assert(`${inner.lineNumber}:${inner.columnNumber}`, "21:5");
+    assert(`${test_function_source_pos.lineNumber}:${test_function_source_pos.columnNumber}`, "22:1");
+    assert(`${inner.lineNumber}:${inner.columnNumber}`, "24:5");
     assert(`${f.lineNumber}:${f.columnNumber}`, "1:1");
 }
 
@@ -36,7 +39,7 @@ function test_exception_prepare_stack()
     };
 
     try {
-        throw new Error(""); // line 39, column 19
+        throw new Error(""); // line 42, column 15
     } catch(_e) {
         e = _e;
     }
@@ -47,8 +50,8 @@ function test_exception_prepare_stack()
     const f = e.stack[0];
     assert(f.getFunctionName(), 'test_exception_prepare_stack');
     assert(f.getFileName().endsWith('test_builtin.js'));
-    assert(f.getLineNumber(), 39);
-    assert(f.getColumnNumber(), 19);
+    assert(f.getLineNumber(), 42);
+    assert(f.getColumnNumber(), 15);
     assert(!f.isNative());
     assert(!f.isEval());
     assert(!f.isAsync());
@@ -58,7 +61,7 @@ function test_exception_prepare_stack()
     assert(f.getMethodName(), undefined);
     assert(f.getScriptNameOrSourceURL().endsWith('test_builtin.js'));
     assert(f.toString().includes('test_exception_prepare_stack'));
-    assert(f.toString().includes('test_builtin.js:39:19'));
+    assert(f.toString().includes('test_builtin.js:42:15'));
 }
 
 // Keep this at the top; it tests source positions.
@@ -73,7 +76,7 @@ function test_exception_stack_size_limit()
     };
 
     try {
-        throw new Error(""); // line 67, column 19
+        throw new Error(""); // line 79, column 15
     } catch(_e) {
         e = _e;
     }
@@ -85,8 +88,8 @@ function test_exception_stack_size_limit()
     const f = e.stack[0];
     assert(f.getFunctionName(), 'test_exception_stack_size_limit');
     assert(f.getFileName().endsWith('test_builtin.js'));
-    assert(f.getLineNumber(), 67);
-    assert(f.getColumnNumber(), 19);
+    assert(f.getLineNumber(), 79);
+    assert(f.getColumnNumber(), 15);
     assert(!f.isNative());
 }
 
