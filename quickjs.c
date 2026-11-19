@@ -407,6 +407,11 @@ struct JSRuntime {
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
 
+    /* Called whenever a script/module body has finished evaluating: the
+       embedder uses it to checkpoint nextTick before returning to the loop. */
+    JSScriptBoundaryHook *script_boundary_hook;
+    void *script_boundary_hook_opaque;
+
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
     // for smuggling the parent promise from js_promise_then
@@ -33341,6 +33346,8 @@ JSValue JS_LoadModule(JSContext *ctx, const char *basename,
     return promise;
 }
 
+static void js_script_boundary_checkpoint(JSRuntime *rt);
+
 static JSValue js_dynamic_import_job(JSContext *ctx,
                                      int argc, JSValueConst *argv)
 {
@@ -39865,6 +39872,9 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
         fail:
             return JS_EXCEPTION;
         }
+        /* A module body is a macrotask boundary: let the embedder checkpoint
+           queued nextTick callbacks before control returns to the loop. */
+        js_script_boundary_checkpoint(ctx->rt);
     } else {
         JS_FreeValue(ctx, fun_obj);
         ret_val = JS_ThrowTypeError(ctx, "bytecode function expected");
@@ -57735,6 +57745,18 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     JS_FreeValue(ctx, res);
 
     return res2;
+}
+
+void JS_SetScriptBoundaryHook(JSRuntime *rt, JSScriptBoundaryHook *hook, void *opaque)
+{
+    rt->script_boundary_hook = hook;
+    rt->script_boundary_hook_opaque = opaque;
+}
+
+static void js_script_boundary_checkpoint(JSRuntime *rt)
+{
+    if (rt->script_boundary_hook)
+        rt->script_boundary_hook(rt, rt->script_boundary_hook_opaque);
 }
 
 void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)

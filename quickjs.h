@@ -1353,6 +1353,12 @@ typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
 
+/* Called when a script or module body has finished evaluating, i.e. at a
+   macrotask boundary. The embedder uses it to checkpoint queued tasks (for
+   example process.nextTick) before control returns to the event loop. */
+typedef void JSScriptBoundaryHook(JSRuntime *rt, void *opaque);
+JS_EXTERN void JS_SetScriptBoundaryHook(JSRuntime *rt, JSScriptBoundaryHook *hook, void *opaque);
+
 /* is_handled = true means that the rejection is handled */
 typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            JSValueConst reason,
