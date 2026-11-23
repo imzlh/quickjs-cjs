@@ -722,6 +722,91 @@ static void module_create_retry_from_cycle_peer(void)
     JS_FreeRuntime(rt);
 }
 
+static JSModuleDef *create_shared_dag_loader(JSContext *ctx, const char *name,
+                                             void *opaque)
+{
+    int *loads = opaque;
+    int index, length;
+    char source[320];
+    JSValue module;
+    JSModuleDef *m;
+
+    assert(sscanf(name, "create-dag-%d", &index) == 1);
+    assert(index >= 0 && index <= 64);
+    (*loads)++;
+    if (index < 2) {
+        length = snprintf(source, sizeof(source),
+                          "globalThis.createDagCount++;export const value=%d;",
+                          index);
+    } else {
+        length = snprintf(source, sizeof(source),
+                          "import {value as left} from 'create-dag-%d';"
+                          "import {value as right} from 'create-dag-%d';"
+                          "globalThis.createDagCount++;"
+                          "export const value=(left+right)%%997;",
+                          index - 1, index - 2);
+    }
+    assert(length > 0 && (size_t)length < sizeof(source));
+    module = JS_Eval(ctx, source, length, name,
+                     JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(module))
+        return NULL;
+    m = JS_VALUE_GET_PTR(module);
+    JS_FreeValue(ctx, module);
+    return m;
+}
+
+static void module_create_shared_dag(void)
+{
+    static const char entry_code[] =
+        "import {value} from 'create-dag-64';globalThis.createDagValue=value";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue entry, result, global, value;
+    JSMemoryUsage usage;
+    int loads = 0, left = 0, right = 1, index;
+    int32_t actual;
+
+    JS_SetModuleLoaderFunc(rt, NULL, create_shared_dag_loader, &loads);
+    global = JS_GetGlobalObject(ctx);
+    assert(JS_SetPropertyStr(ctx, global, "createDagCount", JS_NewInt32(ctx, 0)) == 1);
+    entry = JS_Eval(ctx, entry_code, strlen(entry_code), "create-dag-entry",
+                    JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(entry));
+    assert(loads == 65);
+    JS_ComputeMemoryUsage(rt, &usage);
+    JS_SetMemoryLimit(rt, (size_t)usage.malloc_size + 256);
+    result = JS_EvalFunction(ctx, JS_DupValue(ctx, entry));
+    JS_SetMemoryLimit(rt, 0);
+    assert(JS_IsException(result));
+    assert(JS_HasException(ctx));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    for (index = 0; index < 2; index++) {
+        result = JS_EvalFunction(ctx, JS_DupValue(ctx, entry));
+        assert(!JS_IsException(result));
+        assert(JS_PromiseState(ctx, result) == JS_PROMISE_FULFILLED);
+        JS_FreeValue(ctx, result);
+    }
+    for (index = 2; index <= 64; index++) {
+        int next = (left + right) % 997;
+        left = right;
+        right = next;
+    }
+    value = JS_GetPropertyStr(ctx, global, "createDagValue");
+    assert(JS_ToInt32(ctx, &actual, value) == 0);
+    assert(actual == right);
+    JS_FreeValue(ctx, value);
+    value = JS_GetPropertyStr(ctx, global, "createDagCount");
+    assert(JS_ToInt32(ctx, &actual, value) == 0);
+    assert(actual == 65);
+    assert(loads == 65);
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, entry);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void cfunctiondata_rejects_module_handles(void)
 {
     static const char code[] = "export const value = 1";
@@ -3550,6 +3635,7 @@ int main(void)
     module_resolve_retry();
     module_parse_failure_cleanup();
     module_create_retry_from_cycle_peer();
+    module_create_shared_dag();
     cfunctiondata_rejects_module_handles();
     module_apis_reject_foreign_context();
     module_handle_outlives_owner_context();

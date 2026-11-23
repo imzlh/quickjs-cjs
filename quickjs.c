@@ -1276,7 +1276,7 @@ struct JSModuleDef {
     uint64_t resolve_epoch;
     bool func_initialized;
     bool func_creating;
-    bool func_created;
+    struct JSModuleCreateState *func_create_state;
     bool mutable_namespace;
     JSModuleStatus status : 8;
     /* temp use during js_module_link() & js_module_evaluate() */
@@ -32748,8 +32748,19 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
     return -1;
 }
 
-/* must be done before js_link_module() because of cyclic references */
-static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
+typedef struct {
+    JSModuleDef *module;
+    struct JSModuleCreateState *previous_state;
+} JSModuleCreateEntry;
+
+typedef struct JSModuleCreateState {
+    JSModuleCreateEntry *entries;
+    int count;
+    int size;
+} JSModuleCreateState;
+
+static int js_create_module_function_pass(JSContext *ctx, JSModuleDef *m,
+                                          JSModuleCreateState *state)
 {
     bool is_c_module;
     int i;
@@ -32759,12 +32770,18 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
         JS_ThrowInternalError(ctx, "module dependency was not resolved");
         return -1;
     }
-    /* func_created is only a completed-pass marker.  A later pass may start
-       at another member of a cycle after an earlier ancestor failed, so it
-       must still walk the dependency graph.  func_initialized keeps the
-       bytecode-to-closure conversion one-shot; func_creating breaks cycles. */
-    if (m->func_creating)
+    if (m->status >= JS_MODULE_STATUS_LINKED ||
+        m->func_creating || m->func_create_state == state)
         return 0;
+    if (js_resize_array(ctx, (void **)&state->entries,
+                        sizeof(state->entries[0]), &state->size,
+                        state->count + 1))
+        return -1;
+    state->entries[state->count++] = (JSModuleCreateEntry) {
+        .module = m,
+        .previous_state = m->func_create_state,
+    };
+    m->func_create_state = state;
 
     is_c_module = (m->init_func != NULL);
 
@@ -32811,16 +32828,30 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
                 goto fail;
             }
         }
-        if (js_create_module_function(ctx, rme->module) < 0)
+        if (js_create_module_function_pass(ctx, rme->module, state) < 0)
             goto fail;
     }
 
     m->func_creating = false;
-    m->func_created = true;
     return 0;
  fail:
     m->func_creating = false;
     return -1;
+}
+
+/* Restore enclosing passes after loader re-entry, including failed passes. */
+static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
+{
+    JSModuleCreateState state = { 0 };
+    int ret;
+
+    ret = js_create_module_function_pass(ctx, m, &state);
+    while (state.count > 0) {
+        JSModuleCreateEntry *entry = &state.entries[--state.count];
+        entry->module->func_create_state = entry->previous_state;
+    }
+    js_free(ctx, state.entries);
+    return ret;
 }
 
 
