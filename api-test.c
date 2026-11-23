@@ -874,7 +874,8 @@ static void cfunctiondata_rejects_module_handles(void)
     JSContext *owner = JS_NewContext(rt1);
     JSContext *peer = JS_NewContext(rt1);
     JSContext *foreign = JS_NewContext(rt2);
-    JSValue module, other_module, func, error, data[2];
+    JSValue module, other_module, func, error;
+    JSValueConst module_data[1], data[2];
 
     module = JS_Eval(owner, code, strlen(code), "captured-module",
                      JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
@@ -882,23 +883,24 @@ static void cfunctiondata_rejects_module_handles(void)
                            JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     assert(!JS_IsException(module));
     assert(!JS_IsException(other_module));
+    module_data[0] = module;
 
     func = JS_NewCFunctionData2(owner, cfuncdata_callback, "capture", 0, 0,
-                                1, &module);
+                                1, module_data);
     assert(JS_IsException(func));
     error = JS_GetException(owner);
     assert(JS_IsError(error));
     JS_FreeValue(owner, error);
 
     func = JS_NewCFunctionData2(peer, cfuncdata_callback, "capture", 0, 0,
-                                1, &module);
+                                1, module_data);
     assert(JS_IsException(func));
     error = JS_GetException(peer);
     assert(JS_IsError(error));
     JS_FreeValue(peer, error);
 
     func = JS_NewCFunctionData2(foreign, cfuncdata_callback, "capture", 0, 0,
-                                1, &module);
+                                1, module_data);
     assert(JS_IsException(func));
     error = JS_GetException(foreign);
     assert(JS_IsError(error));

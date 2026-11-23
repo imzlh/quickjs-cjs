@@ -65509,7 +65509,7 @@ typedef struct JSFinRecEntry {
      * use its own target as the token, and then a strong reference here makes
      * the pair immortal). A NULL token_weak means "the token was collected, so
      * unregister() can never match it again". */
-    JSValue token;
+    JSValueConst token;
     JSWeakRefRecord *token_weak;
     JSValue cb;
     JSContext *ctx;
