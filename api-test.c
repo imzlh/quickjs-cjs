@@ -443,6 +443,65 @@ static void module_pending_await(void)
     JS_FreeRuntime(rt);
 }
 
+struct script_boundary_state {
+    int calls;
+};
+
+static void script_boundary_counter(JSRuntime *rt, void *opaque)
+{
+    struct script_boundary_state *state = opaque;
+    assert(rt != NULL);
+    state->calls++;
+}
+
+static void module_boundary_checkpoint(void)
+{
+    static const char fulfill_code[] = "await 0; globalThis.tlaDone = true;";
+    static const char reject_code[] = "await Promise.reject('tla failure');";
+    struct script_boundary_state state = { 0 };
+    JSContext *job_ctx;
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue promise;
+    int status;
+
+    JS_SetScriptBoundaryHook(rt, script_boundary_counter, &state);
+    promise = JS_Eval(ctx, fulfill_code, strlen(fulfill_code), "tla-fulfill",
+                      JS_EVAL_TYPE_MODULE);
+    assert(!JS_IsException(promise));
+    assert(JS_IsPromise(promise));
+    assert(JS_PROMISE_PENDING == JS_PromiseState(ctx, promise));
+    assert(state.calls == 1);
+    while ((status = JS_ExecutePendingJob(rt, &job_ctx)) > 0)
+        ;
+    assert(status == 0);
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, promise));
+    assert(state.calls == 1);
+    JS_FreeValue(ctx, promise);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    state.calls = 0;
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    JS_SetScriptBoundaryHook(rt, script_boundary_counter, &state);
+    promise = JS_Eval(ctx, reject_code, strlen(reject_code), "tla-reject",
+                      JS_EVAL_TYPE_MODULE);
+    assert(!JS_IsException(promise));
+    assert(JS_IsPromise(promise));
+    assert(JS_PROMISE_PENDING == JS_PromiseState(ctx, promise));
+    assert(state.calls == 1);
+    while ((status = JS_ExecutePendingJob(rt, &job_ctx)) > 0)
+        ;
+    assert(status == 0);
+    assert(JS_PROMISE_REJECTED == JS_PromiseState(ctx, promise));
+    assert(state.calls == 1);
+    JS_PromiseMarkAsHandled(ctx, promise);
+    JS_FreeValue(ctx, promise);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 // A module value read back from bytecode is owned like any other value.
 static void module_value_ownership(void)
 {
@@ -3644,6 +3703,7 @@ int main(void)
     module_link_retry_after_runtime_export();
     reentrant_circular_module_evaluation();
     module_pending_await();
+    module_boundary_checkpoint();
     module_value_ownership();
     module_unhandled_rejection();
     dynamic_import_sync_ok();

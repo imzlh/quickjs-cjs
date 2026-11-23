@@ -1353,9 +1353,12 @@ typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
 
-/* Called when a script or module body has finished evaluating, i.e. at a
-   macrotask boundary. The embedder uses it to checkpoint queued tasks (for
-   example process.nextTick) before control returns to the event loop. */
+/* Called when module evaluation reaches an embedder scheduling boundary. For
+   a module with top-level await this is the initial boundary before its
+   pending continuation; it is not called again when that promise settles.
+   The embedder uses it to checkpoint queued tasks (for example
+   process.nextTick) before control returns to the event loop. Script
+   evaluation is not reported here. */
 typedef void JSScriptBoundaryHook(JSRuntime *rt, void *opaque);
 JS_EXTERN void JS_SetScriptBoundaryHook(JSRuntime *rt, JSScriptBoundaryHook *hook, void *opaque);
 
