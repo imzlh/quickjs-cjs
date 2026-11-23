@@ -2904,27 +2904,32 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+static void js_free_jobs(JSRuntime *rt, struct list_head *jobs)
+{
+    while (!list_empty(jobs)) {
+        JSJobEntry *job = list_entry(jobs->next, JSJobEntry, link);
+        list_del(&job->link);
+        for (int index = 0; index < job->argc; index++)
+            JS_FreeValueRT(rt, job->argv[index]);
+        js_free_rt(rt, job);
+    }
+}
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
-    struct list_head *el, *el1;
     bool leak = false;
     int i;
 
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
     JS_ClearWeakRefKeptObjects(rt);
-
-    list_for_each_safe(el, el1, &rt->job_list) {
-        JSJobEntry *e = list_entry(el, JSJobEntry, link);
-        for(i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        js_free_rt(rt, e);
-    }
-    init_list_head(&rt->job_list);
+    js_free_jobs(rt, &rt->job_list);
 
     JS_RunGC(rt);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+    struct list_head *el, *el1;
+
     /* leaking objects */
     if (check_dump_flag(rt, JS_DUMP_LEAKS)) {
         bool header_done;
@@ -3614,6 +3619,25 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
         mark_func(rt, &ctx->regexp_result_shape->header);
 }
 
+/* A job entry keeps its originating context as a raw pointer.  Context
+   teardown therefore has to discard entries for that context before freeing
+   the context itself; otherwise a later checkpoint can call through a
+   dangling JSContext after a sandbox is collected. */
+static void js_free_context_jobs(JSRuntime *rt, JSContext *ctx)
+{
+    struct list_head discarded_jobs, *entry, *next;
+
+    init_list_head(&discarded_jobs);
+    list_for_each_safe(entry, next, &rt->job_list) {
+        JSJobEntry *job = list_entry(entry, JSJobEntry, link);
+        if (job->ctx != ctx)
+            continue;
+        list_del(entry);
+        list_add_tail(entry, &discarded_jobs);
+    }
+    js_free_jobs(rt, &discarded_jobs);
+}
+
 void JS_FreeContext(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -3622,6 +3646,8 @@ void JS_FreeContext(JSContext *ctx)
     if (--JS_REF_COUNT(ctx) > 0)
         return;
     assert(JS_REF_COUNT(ctx) == 0);
+
+    js_free_context_jobs(rt, ctx);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_ATOMS
     if (check_dump_flag(rt, JS_DUMP_ATOMS))

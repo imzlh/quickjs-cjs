@@ -339,6 +339,44 @@ static void raw_context_global_var(void)
     JS_FreeRuntime(rt);
 }
 
+static JSValue record_job_call(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    int *calls = JS_GetContextOpaque(ctx);
+
+    assert(argc == 1);
+    assert(JS_VALUE_GET_INT(argv[0]) == ++*calls);
+    return JS_UNDEFINED;
+}
+
+static void jobs_of_released_context(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *active = JS_NewContextRaw(rt);
+    JSContext *released = JS_NewContextRaw(rt);
+    JSValueConst first[] = { JS_NewInt32(active, 1) };
+    JSValueConst second[] = { JS_NewInt32(active, 2) };
+    JSContext *job_ctx;
+    int active_calls = 0;
+    int released_calls = 0;
+
+    JS_SetContextOpaque(active, &active_calls);
+    JS_SetContextOpaque(released, &released_calls);
+    assert(JS_EnqueueJob(released, record_job_call, 1, first) == 0);
+    assert(JS_EnqueueJob(active, record_job_call, 1, first) == 0);
+    assert(JS_EnqueueJob(released, record_job_call, 1, second) == 0);
+    assert(JS_EnqueueJob(active, record_job_call, 1, second) == 0);
+    JS_FreeContext(released);
+    JS_RunGC(rt);
+    assert(JS_GetPendingJobContext(rt) == active);
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 1 && job_ctx == active);
+    assert(JS_GetPendingJobContext(rt) == active);
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 1 && job_ctx == active);
+    assert(!JS_IsJobPending(rt));
+    assert(active_calls == 2 && released_calls == 0);
+    JS_FreeContext(active);
+    JS_FreeRuntime(rt);
+}
+
 static void is_array(void)
 {
     JSRuntime *rt = new_runtime();
@@ -3506,6 +3544,7 @@ int main(void)
     async_call();
     async_call_stack_overflow();
     raw_context_global_var();
+    jobs_of_released_context();
     is_array();
     module_serde();
     module_resolve_retry();
