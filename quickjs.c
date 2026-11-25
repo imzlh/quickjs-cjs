@@ -211,6 +211,18 @@ enum {
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
 
+/* User-defined class IDs identify a class across every runtime in this
+ * process. JS_NewClass still registers the class separately on each runtime. */
+static JSClassID js_class_id_alloc = JS_CLASS_INIT_COUNT;
+#if JS_HAVE_THREADS
+static js_once_t js_class_id_mutex_once = JS_ONCE_INIT;
+static js_mutex_t js_class_id_mutex;
+
+static void js_class_id_mutex_init(void) {
+    js_mutex_init(&js_class_id_mutex);
+}
+#endif
+
 /* number of typed array types */
 #define JS_TYPED_ARRAY_COUNT  (JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY + 1)
 static uint8_t const typed_array_size_log2[JS_TYPED_ARRAY_COUNT];
@@ -370,7 +382,6 @@ struct JSRuntime {
     JSAtomStruct **atom_array;
     int atom_free_index; /* 0 = none */
 
-    JSClassID js_class_id_alloc; /* counter for user defined classes */
     int class_count;    /* size of class_array */
     JSClass *class_array;
 
@@ -2606,8 +2617,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     if (init_shape_hash(rt))
         goto fail;
 
-    rt->js_class_id_alloc = JS_CLASS_INIT_COUNT;
-
     rt->stack_size = JS_DEFAULT_STACK_SIZE;
 
     JS_UpdateStackTop(rt);
@@ -4768,14 +4777,24 @@ static inline bool JS_IsEmptyString(JSValueConst v)
 
 /* JSClass support */
 
-/* a new class ID is allocated if *pclass_id == 0, otherwise *pclass_id is left unchanged */
+/* A class ID is process-wide; its class definition is registered per runtime. */
 JSClassID JS_NewClassID(JSRuntime *rt, JSClassID *pclass_id)
 {
+    (void)rt;
+#if JS_HAVE_THREADS
+    js_once(&js_class_id_mutex_once, js_class_id_mutex_init);
+    js_mutex_lock(&js_class_id_mutex);
+#endif
     JSClassID class_id = *pclass_id;
     if (class_id == 0) {
-        class_id = rt->js_class_id_alloc++;
-        *pclass_id = class_id;
+        if (js_class_id_alloc < (1u << 16)) {
+            class_id = js_class_id_alloc++;
+            *pclass_id = class_id;
+        }
     }
+#if JS_HAVE_THREADS
+    js_mutex_unlock(&js_class_id_mutex);
+#endif
     return class_id;
 }
 
@@ -4812,7 +4831,7 @@ static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
     JSClass *cl, *new_class_array;
     struct list_head *el;
 
-    if (class_id >= (1 << 16))
+    if (class_id == JS_INVALID_CLASS_ID || class_id >= (1 << 16))
         return -1;
     if (class_id < rt->class_count &&
         rt->class_array[class_id].class_id != 0)

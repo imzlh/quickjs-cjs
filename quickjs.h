@@ -838,6 +838,8 @@ typedef struct JSEvalOptions {
 } JSEvalOptions;
 
 #define JS_INVALID_CLASS_ID 0
+/* The returned ID is process-wide and stable for the supplied storage; register
+ * its class definition separately on every runtime that uses the class. */
 JS_EXTERN JSClassID JS_NewClassID(JSRuntime *rt, JSClassID *pclass_id);
 /* Returns the class ID if `v` is an object, otherwise returns JS_INVALID_CLASS_ID. */
 JS_EXTERN JSClassID JS_GetClassID(JSValueConst v);

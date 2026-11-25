@@ -3344,6 +3344,79 @@ static void get_class_name(void)
     JS_FreeRuntime(rt);
 }
 
+static JSClassID cross_runtime_class_a;
+static JSClassID cross_runtime_class_b;
+static unsigned cross_runtime_finalizers_a;
+static unsigned cross_runtime_finalizers_b;
+
+static void cross_runtime_finalizer_a(JSRuntime *rt, JSValue value) {
+    (void)rt;
+    assert(JS_GetOpaque(value, cross_runtime_class_a) == &cross_runtime_finalizers_a);
+    cross_runtime_finalizers_a++;
+}
+
+static void cross_runtime_finalizer_b(JSRuntime *rt, JSValue value) {
+    (void)rt;
+    assert(JS_GetOpaque(value, cross_runtime_class_b) == &cross_runtime_finalizers_b);
+    cross_runtime_finalizers_b++;
+}
+
+static void class_ids_are_stable_across_runtimes(void) {
+    JSClassDef def_a = { .class_name = "CrossRuntimeA", .finalizer = cross_runtime_finalizer_a };
+    JSClassDef def_b = { .class_name = "CrossRuntimeB", .finalizer = cross_runtime_finalizer_b };
+    JSRuntime *first = new_runtime();
+    JSRuntime *second = new_runtime();
+    assert(first && second);
+
+    JS_NewClassID(first, &cross_runtime_class_a);
+    JS_NewClassID(first, &cross_runtime_class_b);
+    assert(cross_runtime_class_a != cross_runtime_class_b);
+    assert(JS_NewClass(first, cross_runtime_class_a, &def_a) == 0);
+    assert(JS_NewClass(first, cross_runtime_class_b, &def_b) == 0);
+
+    JSClassID second_only_class = JS_INVALID_CLASS_ID;
+    JSClassDef second_only_def = { .class_name = "SecondRuntimeOnly" };
+    JS_NewClassID(second, &second_only_class);
+    assert(second_only_class != JS_INVALID_CLASS_ID);
+    assert(second_only_class != cross_runtime_class_a);
+    assert(second_only_class != cross_runtime_class_b);
+    assert(JS_NewClass(second, second_only_class, &second_only_def) == 0);
+    assert(JS_NewClass(second, JS_INVALID_CLASS_ID, &second_only_def) < 0);
+
+    /* Initialization order must not affect the classes installed by another
+     * runtime, including their object/finalizer identity. */
+    JS_NewClassID(second, &cross_runtime_class_b);
+    JS_NewClassID(second, &cross_runtime_class_a);
+    assert(JS_NewClass(second, cross_runtime_class_b, &def_b) == 0);
+    assert(JS_NewClass(second, cross_runtime_class_a, &def_a) == 0);
+
+    JSContext *first_ctx = JS_NewContext(first);
+    JSContext *second_ctx = JS_NewContext(second);
+    assert(first_ctx && second_ctx);
+    JSValue values[] = {
+        JS_NewObjectClass(first_ctx, cross_runtime_class_a),
+        JS_NewObjectClass(first_ctx, cross_runtime_class_b),
+        JS_NewObjectClass(second_ctx, cross_runtime_class_b),
+        JS_NewObjectClass(second_ctx, cross_runtime_class_a),
+    };
+    assert(!JS_IsException(values[0]) && !JS_IsException(values[1]) &&
+           !JS_IsException(values[2]) && !JS_IsException(values[3]));
+    JS_SetOpaque(values[0], &cross_runtime_finalizers_a);
+    JS_SetOpaque(values[1], &cross_runtime_finalizers_b);
+    JS_SetOpaque(values[2], &cross_runtime_finalizers_b);
+    JS_SetOpaque(values[3], &cross_runtime_finalizers_a);
+    JS_FreeValue(first_ctx, values[0]);
+    JS_FreeValue(first_ctx, values[1]);
+    JS_FreeValue(second_ctx, values[2]);
+    JS_FreeValue(second_ctx, values[3]);
+    assert(cross_runtime_finalizers_a == 2);
+    assert(cross_runtime_finalizers_b == 2);
+    JS_FreeContext(first_ctx);
+    JS_FreeContext(second_ctx);
+    JS_FreeRuntime(first);
+    JS_FreeRuntime(second);
+}
+
 void object_from(void)
 {
     JSRuntime *rt = new_runtime();
@@ -3739,6 +3812,7 @@ int main(void)
     detach_array_buffer_free_once();
     detach_array_buffer_runtime_api();
     typed_array_sort_index_overflow();
+    class_ids_are_stable_across_runtimes();
     transfer_external_array_buffer();
     resize_external_array_buffer();
     transfer_default_managed_array_buffer();
