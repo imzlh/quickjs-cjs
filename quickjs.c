@@ -6857,6 +6857,9 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
         p->u.array.count = 0;
         break;
     case JS_CLASS_ERROR:
+        /* A formatter may return undefined, which is still a captured stack. */
+        p->u.object_data = JS_UNINITIALIZED;
+        goto set_exotic;
     case JS_CLASS_NUMBER:
     case JS_CLASS_STRING:
     case JS_CLASS_BOOLEAN:
@@ -8946,7 +8949,7 @@ static bool can_store_error_stack(JSValueConst obj)
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id != JS_CLASS_ERROR)
         return false;
-    if (!JS_IsUndefined(p->u.object_data))
+    if (!JS_IsUninitialized(p->u.object_data))
         return false;
     if (find_own_property1(p, JS_ATOM_stack))
         return false;
@@ -9008,7 +9011,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
     i = 0;
 
-    if (!JS_IsNull(ctx->error_ctor)) {
+    /* Diagnostic traces for non-Error throws must not invoke user formatters. */
+    if (!JS_IsNull(ctx->error_ctor) &&
+        (has_filter_func || can_store_error_stack(error_obj) ||
+         can_add_backtrace(error_obj))) {
         prepare = js_dup(ctx->error_prepare_stack);
         has_prepare = JS_IsFunction(ctx, prepare);
     }
@@ -21983,7 +21989,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
  exception:
     sf->cur_pc = pc;
     if (needs_backtrace(rt->current_exception)
-    || JS_IsUndefined(ctx->error_back_trace)) {
+    || (!JS_IsError(rt->current_exception) &&
+        JS_IsUndefined(ctx->error_back_trace))) {
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
@@ -45047,6 +45054,8 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
         return JS_ThrowTypeErrorNotAnObject(ctx);
     p = JS_VALUE_GET_OBJ(this_val);
     if (p->class_id != JS_CLASS_ERROR)
+        return JS_UNDEFINED;
+    if (JS_IsUninitialized(p->u.object_data))
         return JS_UNDEFINED;
     return js_dup(p->u.object_data);
 }

@@ -124,6 +124,69 @@ function test_exception_capture_stack_trace_filter()
   assert(!o.stack.includes('log_stack'));
 }
 
+function test_exception_stack_capture_state()
+{
+    var saved_prepare = Error.prepareStackTrace;
+    var calls = 0;
+
+    function check_rethrow(value) {
+        var caught = false;
+        function rethrow() {
+            try {
+                throw value;
+            } catch (error) {
+                throw error;
+            }
+        }
+        try {
+            rethrow();
+        } catch (error) {
+            caught = true;
+            assert(error === value);
+        }
+        assert(caught);
+    }
+
+    try {
+        Error.prepareStackTrace = () => {
+            calls++;
+            return undefined;
+        };
+        var undefined_stack = new Error("undefined stack");
+        assert(calls, 1);
+        assert(undefined_stack.stack, undefined);
+        check_rethrow(undefined_stack);
+        assert(calls, 1, "undefined is already a captured stack");
+        assert(undefined_stack.stack, undefined);
+
+        calls = 0;
+        var stack = {};
+        Error.prepareStackTrace = () => {
+            calls++;
+            return stack;
+        };
+        var captured = new Error("captured stack");
+        assert(calls, 1);
+        assert(captured.stack === stack);
+        Error.prepareStackTrace = () => {
+            calls++;
+            return "replacement stack";
+        };
+        check_rethrow(captured);
+        assert(calls, 1, "rethrow must not invoke a replacement formatter");
+        assert(captured.stack === stack);
+
+        calls = 0;
+        for (var value of [undefined, null, false, 42, "non-Error", {},
+                          Object.create(Error.prototype)]) {
+            check_rethrow(value);
+        }
+        assert(calls, 0, "non-Error diagnostic traces must not invoke the formatter");
+    } finally {
+        Error.prepareStackTrace = saved_prepare;
+    }
+}
+
 function my_func(a, b)
 {
     return a + b;
@@ -1407,4 +1470,5 @@ test_exception_prepare_stack();
 test_exception_stack_size_limit();
 test_exception_capture_stack_trace();
 test_exception_capture_stack_trace_filter();
+test_exception_stack_capture_state();
 test_cur_pc();
