@@ -1167,6 +1167,12 @@ JS_EXTERN int JS_FreezeObject(JSContext *ctx, JSValueConst obj);
 JS_EXTERN int JS_GetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
                                      uint32_t *plen, JSValueConst obj,
                                      int flags);
+/* Fails with a RangeError when the filtered own-key count exceeds max_count;
+   unsupported exotic objects are rejected without invoking their key hook. */
+JS_EXTERN int JS_GetOwnPropertyNamesLimited(JSContext *ctx,
+                                           JSPropertyEnum **ptab,
+                                           uint32_t *plen, JSValueConst obj,
+                                           int flags, uint32_t max_count);
 JS_EXTERN int JS_GetOwnProperty(JSContext *ctx, JSPropertyDescriptor *desc,
                                 JSValueConst obj, JSAtom prop);
 JS_EXTERN void JS_FreePropertyEnum(JSContext *ctx, JSPropertyEnum *tab,

@@ -10401,10 +10401,12 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
 
 /* return < 0 in case if exception, 0 if OK. ptab and its atoms must
    be freed by the user. */
-static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+static int __exception JS_GetOwnPropertyNamesInternalLimited(JSContext *ctx,
                                                       JSPropertyEnum **ptab,
                                                       uint32_t *plen,
-                                                      JSObject *p, int flags)
+                                                      JSObject *p, int flags,
+                                                      uint32_t max_count,
+                                                      bool reject_unsupported_exotic)
 {
     int i, j;
     JSShape *sh;
@@ -10457,16 +10459,40 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
         }
     }
 
+    if (reject_unsupported_exotic &&
+        (uint64_t)num_keys_count + str_keys_count + sym_keys_count > max_count) {
+        JS_ThrowRangeError(ctx, "too many own properties");
+        return -1;
+    }
+
     if (p->is_exotic) {
         if (p->fast_array) {
             if (flags & JS_GPN_STRING_MASK) {
+                if (reject_unsupported_exotic &&
+                    ((uint64_t)num_keys_count + str_keys_count +
+                        sym_keys_count + p->u.array.count) > max_count) {
+                    JS_ThrowRangeError(ctx, "too many own properties");
+                    return -1;
+                }
                 num_keys_count += p->u.array.count;
             }
         } else if (p->class_id == JS_CLASS_STRING) {
             if (flags & JS_GPN_STRING_MASK) {
-                num_keys_count += js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+                uint32_t string_length = js_string_obj_get_length(
+                    ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+                if (reject_unsupported_exotic &&
+                    ((uint64_t)num_keys_count + str_keys_count +
+                        sym_keys_count + string_length) > max_count) {
+                    JS_ThrowRangeError(ctx, "too many own properties");
+                    return -1;
+                }
+                num_keys_count += string_length;
             }
         } else {
+            if (reject_unsupported_exotic) {
+                JS_ThrowTypeError(ctx, "unsupported exotic object");
+                return -1;
+            }
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
             if (em && em->get_own_property_names) {
                 if (em->get_own_property_names(ctx, &tab_exotic, &exotic_count,
@@ -10498,6 +10524,14 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 }
             }
         }
+    }
+
+    if (reject_unsupported_exotic &&
+        (uint64_t)num_keys_count + str_keys_count + sym_keys_count +
+            exotic_keys_count > max_count) {
+        js_free_prop_enum(ctx, tab_exotic, exotic_count);
+        JS_ThrowRangeError(ctx, "too many own properties");
+        return -1;
     }
 
     /* fill them */
@@ -10590,6 +10624,15 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     return 0;
 }
 
+static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+                                                      JSPropertyEnum **ptab,
+                                                      uint32_t *plen,
+                                                      JSObject *p, int flags)
+{
+    return JS_GetOwnPropertyNamesInternalLimited(ctx, ptab, plen, p, flags,
+                                                 UINT32_MAX, false);
+}
+
 int JS_GetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
                            uint32_t *plen, JSValueConst obj, int flags)
 {
@@ -10599,6 +10642,21 @@ int JS_GetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
     }
     return JS_GetOwnPropertyNamesInternal(ctx, ptab, plen,
                                           JS_VALUE_GET_OBJ(obj), flags);
+}
+
+int JS_GetOwnPropertyNamesLimited(JSContext *ctx, JSPropertyEnum **ptab,
+                                  uint32_t *plen, JSValueConst obj, int flags,
+                                  uint32_t max_count)
+{
+    *ptab = NULL;
+    *plen = 0;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT) {
+        JS_ThrowTypeErrorNotAnObject(ctx);
+        return -1;
+    }
+    return JS_GetOwnPropertyNamesInternalLimited(ctx, ptab, plen,
+                                                 JS_VALUE_GET_OBJ(obj), flags,
+                                                 max_count, true);
 }
 
 /* Return -1 if exception,
