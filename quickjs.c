@@ -65300,7 +65300,7 @@ static void js__atomics_init(void) {
     js_mutex_init(&js_atomics_mutex);
 }
 
-void JS_InterruptAtomicsWait(JSRuntime *rt) {
+void JS_InterruptAtomicsWaiters(JSRuntime *rt) {
     struct list_head *el, *el1;
     JSAtomicsWaiter *waiter;
 
