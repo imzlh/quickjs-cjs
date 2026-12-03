@@ -358,6 +358,24 @@ typedef struct JSValueLink {
     JSValueConst value;
 } JSValueLink;
 
+typedef enum JSExecutionNodeKind {
+    JS_EXECUTION_NODE_ASYNC_FUNCTION,
+    JS_EXECUTION_NODE_ASYNC_GENERATOR,
+    JS_EXECUTION_NODE_PROMISE,
+} JSExecutionNodeKind;
+
+typedef struct JSExecutionNode {
+    struct list_head link;
+    JSExecutionScope *scope;
+    JSExecutionNodeKind kind;
+} JSExecutionNode;
+
+struct JSExecutionScope {
+    int ref_count;
+    bool cancelled;
+    struct list_head nodes;
+};
+
 typedef struct JSClass {
     uint32_t class_id; /* 0 means free entry */
     JSAtom class_name;
@@ -422,6 +440,13 @@ struct JSRuntime {
        embedder uses it to checkpoint nextTick before returning to the loop. */
     JSScriptBoundaryHook *script_boundary_hook;
     void *script_boundary_hook_opaque;
+    JSExecutionScope *execution_scope;
+    JSExecutionScopeJobHook *execution_scope_job_hook;
+    void *execution_scope_job_opaque;
+    unsigned execution_scope_cancel_depth;
+    JSExecutionScope *requested_execution_interrupt;
+    JSExecutionScope *execution_interrupt_scope;
+    JSValue execution_interrupt;
 
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
@@ -473,6 +498,7 @@ struct JSRuntime {
 
 typedef struct JSStackFrame {
     struct JSStackFrame *prev_frame; /* NULL if first stack frame */
+    JSExecutionScope *execution_scope;
     JSValue cur_func; /* current function, JS_UNDEFINED if the frame is detached */
     JSValue *arg_buf; /* arguments */
     JSValue *var_buf; /* variables */
@@ -1199,6 +1225,7 @@ typedef struct JSAsyncFunctionState {
    JS_TAG_ASYNC_FUNCTION tag for the GC */
 typedef struct JSAsyncFunctionData {
     JSGCObjectHeader header; /* must come first */
+    JSExecutionNode execution;
     JSValue resolving_funcs[2];
     bool is_active; /* true if the async function state is valid */
     JSAsyncFunctionState func_state;
@@ -1361,6 +1388,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    JSExecutionScope *scope;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -1787,6 +1815,12 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv);
 static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                int argc, JSValueConst *argv);
+static JSValue promise_reaction_job(JSContext *ctx, int argc,
+                                    JSValueConst *argv);
+static void js_cancel_promise(JSContext *ctx, JSValueConst reject,
+                               JSValueConst reason);
+static void js_cancel_promise_value(JSContext *ctx, JSValueConst promise,
+                                     JSValueConst reason);
 static bool js_string_eq(JSString *p1, JSString *p2);
 static int js_string_compare(JSString *p1, JSString *p2);
 static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
@@ -2673,6 +2707,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     JS_UpdateStackTop(rt);
 
     rt->current_exception = JS_UNINITIALIZED;
+    rt->execution_interrupt = JS_UNDEFINED;
 
     return rt;
  fail:
@@ -2788,9 +2823,131 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
     rt->sab_funcs = *sf;
 }
 
-/* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+JSExecutionScope *JS_NewExecutionScope(JSRuntime *rt)
+{
+    JSExecutionScope *scope = js_mallocz_rt(rt, sizeof(*scope));
+    if (scope) {
+        scope->ref_count = 1;
+        init_list_head(&scope->nodes);
+    }
+    return scope;
+}
+
+JSExecutionScope *JS_DupExecutionScope(JSExecutionScope *scope)
+{
+    if (scope)
+        scope->ref_count++;
+    return scope;
+}
+
+void JS_FreeExecutionScope(JSRuntime *rt, JSExecutionScope *scope)
+{
+    if (scope && --scope->ref_count == 0) {
+        assert(list_empty(&scope->nodes));
+        js_free_rt(rt, scope);
+    }
+}
+
+JSExecutionScope *JS_GetExecutionScope(JSRuntime *rt)
+{
+    return rt->execution_scope;
+}
+
+JSExecutionScope *JS_SetExecutionScope(JSRuntime *rt, JSExecutionScope *scope)
+{
+    JSExecutionScope *previous = rt->execution_scope;
+    rt->execution_scope = scope;
+    return previous;
+}
+
+bool JS_IsExecutionScopeCancelled(const JSExecutionScope *scope)
+{
+    return scope && scope->cancelled;
+}
+
+bool JS_IsExecutionScopeRunning(JSRuntime *rt, JSExecutionScope *scope)
+{
+    JSStackFrame *frame;
+    if (!scope)
+        return false;
+    for (frame = rt->current_stack_frame; frame; frame = frame->prev_frame) {
+        if (frame->execution_scope == scope)
+            return true;
+    }
+    return false;
+}
+
+static void js_clear_execution_interrupt(JSRuntime *rt)
+{
+    JS_FreeValueRT(rt, rt->execution_interrupt);
+    rt->execution_interrupt = JS_UNDEFINED;
+    JS_FreeExecutionScope(rt, rt->execution_interrupt_scope);
+    rt->execution_interrupt_scope = NULL;
+}
+
+void JS_RequestExecutionScopeInterrupt(JSContext *ctx, JSExecutionScope *scope)
+{
+    JSRuntime *rt = ctx->rt;
+    JS_FreeExecutionScope(rt, rt->requested_execution_interrupt);
+    rt->requested_execution_interrupt = JS_DupExecutionScope(scope);
+}
+
+JSValue JS_TakeExecutionScopeInterrupt(JSContext *ctx, JSExecutionScope *scope)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue exception;
+    bool matches = JS_IsObject(rt->execution_interrupt) &&
+                   JS_IsObject(rt->current_exception) &&
+                   JS_VALUE_GET_OBJ(rt->execution_interrupt) ==
+                       JS_VALUE_GET_OBJ(rt->current_exception);
+    if (!matches) {
+        js_clear_execution_interrupt(rt);
+        return JS_UNDEFINED;
+    }
+    if (!scope || scope != rt->execution_interrupt_scope)
+        return JS_UNDEFINED;
+    exception = JS_GetException(ctx);
+    JS_ClearUncatchableError(ctx, exception);
+    js_clear_execution_interrupt(rt);
+    return exception;
+}
+
+void JS_SetExecutionScopeJobHook(JSRuntime *rt,
+                                JSExecutionScopeJobHook *hook, void *opaque)
+{
+    rt->execution_scope_job_hook = hook;
+    rt->execution_scope_job_opaque = opaque;
+}
+
+static void js_execution_node_init(JSExecutionNode *node,
+                                    JSExecutionScope *scope,
+                                    JSExecutionNodeKind kind)
+{
+    init_list_head(&node->link);
+    node->scope = JS_DupExecutionScope(scope);
+    node->kind = kind;
+    if (scope)
+        list_add_tail(&node->link, &scope->nodes);
+}
+
+static void js_execution_node_unlink(JSExecutionNode *node)
+{
+    if (node->scope) {
+        list_del(&node->link);
+        init_list_head(&node->link);
+    }
+}
+
+static void js_execution_node_free(JSRuntime *rt, JSExecutionNode *node)
+{
+    js_execution_node_unlink(node);
+    JS_FreeExecutionScope(rt, node->scope);
+    node->scope = NULL;
+}
+
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                           int argc, JSValueConst *argv,
+                           JSExecutionScope *scope)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2803,12 +2960,20 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->scope = JS_DupExecutionScope(scope);
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+/* Host-queued jobs are external; engine continuations pass their scope. */
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, job_func, argc, argv, NULL);
 }
 
 static int JS_KeepWeakRefTarget(JSContext *ctx, JSValueConst target)
@@ -2855,6 +3020,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     JSContext *ctx;
     JSJobEntry *e;
     JSValue res;
+    JSExecutionScope *previous;
     int i, ret;
 
     if (list_empty(&rt->job_list)) {
@@ -2866,7 +3032,21 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
-    res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    previous = JS_SetExecutionScope(rt, e->scope);
+    if (JS_IsExecutionScopeCancelled(e->scope)) {
+        if (e->job_func == promise_reaction_job) {
+            js_cancel_promise(ctx, e->argv[1], JS_UNDEFINED);
+        } else if (e->job_func == js_promise_resolve_thenable_job) {
+            js_cancel_promise_value(ctx, e->argv[0], JS_UNDEFINED);
+        }
+        res = JS_UNDEFINED;
+    } else {
+        res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    }
+    if (rt->execution_scope_job_hook)
+        rt->execution_scope_job_hook(rt, ctx, e->scope, &res,
+                                     rt->execution_scope_job_opaque);
+    JS_SetExecutionScope(rt, previous);
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2874,6 +3054,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     else
         ret = 1;
     JS_FreeValue(ctx, res);
+    JS_FreeExecutionScope(rt, e->scope);
     js_free(ctx, e);
     JS_ClearWeakRefKeptObjects(rt);
     *pctx = ctx;
@@ -2971,6 +3152,7 @@ static void js_free_jobs(JSRuntime *rt, struct list_head *jobs)
         list_del(&job->link);
         for (int index = 0; index < job->argc; index++)
             JS_FreeValueRT(rt, job->argv[index]);
+        JS_FreeExecutionScope(rt, job->scope);
         js_free_rt(rt, job);
     }
 }
@@ -2982,6 +3164,8 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
+    js_clear_execution_interrupt(rt);
+    JS_FreeExecutionScope(rt, rt->requested_execution_interrupt);
     JS_ClearWeakRefKeptObjects(rt);
     js_free_jobs(rt, &rt->job_list);
 
@@ -7327,6 +7511,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     }
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->execution_scope = rt->execution_scope;
     rt->current_stack_frame = sf;
     ctx = s->realm;
     sf->is_strict_mode = false;
@@ -7468,6 +7653,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->execution_scope = rt->execution_scope;
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
     sf->is_strict_mode = false;
@@ -8744,7 +8930,7 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
 {
     JSRuntime *rt = ctx->rt;
 
-    if (unlikely(ctx->debug_throw_hook)) {
+    if (unlikely(ctx->debug_throw_hook) && !JS_IsUncatchableError(obj)) {
         ctx->debug_throw_hook(ctx, obj, JS_DEBUG_THROW_AT_THROW,
                               ctx->debug_throw_opaque);
     }
@@ -9030,7 +9216,7 @@ static bool can_store_error_stack(JSValueConst obj)
 
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
-static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+static int build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
@@ -9049,10 +9235,16 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     int stack_trace_limit;
 
     rt = ctx->rt;
-    if (rt->in_build_stack_trace)
-        return;
+    if (rt->in_build_stack_trace || JS_IsUncatchableError(error_val))
+        return 0;
+    if (JS_IsUncatchableError(rt->current_exception))
+        return -1;
     rt->in_build_stack_trace = true;
     error_obj = js_dup(error_val);
+    prepare = JS_UNDEFINED;
+    has_prepare = false;
+    i = 0;
+    js_dbuf_init(ctx, &dbuf);
 
     // Save exception because conversion to double may fail.
     saved_exception = JS_GetException(ctx);
@@ -9061,6 +9253,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     // Ignore error since it sets d to NAN anyway.
     // coverity[check_return]
     JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
+    if (JS_IsUncatchableError(rt->current_exception))
+        goto fail;
     if (isnan(d) || d < 0.0)
         stack_trace_limit = 0;
     else if (d > INT32_MAX)
@@ -9074,9 +9268,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
 
     stack_trace_limit = min_int(stack_trace_limit, countof(csd));
     stack_trace_limit = max_int(stack_trace_limit, 0);
-    has_prepare = false;
     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
-    i = 0;
 
     /* Diagnostic traces for non-Error throws must not invoke user formatters. */
     if (!JS_IsNull(ctx->error_ctor) &&
@@ -9097,16 +9289,21 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                error.stack reports the mapped original one. */
             if (rt->backtrace_hook)
                 rt->backtrace_hook(ctx, filename, &line_num, &col_num);
+            if (JS_IsUncatchableError(rt->current_exception))
+                goto fail;
             js_new_callsite_data2(ctx, &csd[i++], filename, line_num, col_num);
+            if (JS_IsUncatchableError(rt->current_exception))
+                goto fail;
         }
     } else {
-        js_dbuf_init(ctx, &dbuf);
         if (stack_trace_limit == 0)
             goto done;
         if (filename) {
             i++;
 			if (rt->backtrace_hook)
 				rt->backtrace_hook(ctx, filename, &line_num, &col_num);
+            if (JS_IsUncatchableError(rt->current_exception))
+                goto fail;
             dbuf_printf(&dbuf, "    at %s", filename);
             if (line_num != -1)
                 dbuf_printf(&dbuf, ":%d:%d", line_num, col_num);
@@ -9147,6 +9344,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
 
         if (has_prepare) {
             js_new_callsite_data(ctx, &csd[i], sf);
+            if (JS_IsUncatchableError(rt->current_exception)) {
+                i++;
+                goto fail;
+            }
             /* Map the frame through rt->backtrace_hook exactly as the string
                branch below does. Without this, Error.prepareStackTrace gets
                generated post-transform positions while error.stack gets mapped
@@ -9179,8 +9380,13 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     /* Keep the no-exception contract: the current exception
                        slot was emptied into saved_exception above, and
                        done: re-throws that. */
-                    JS_FreeValue(ctx, JS_GetException(ctx));
+                    if (!JS_IsUncatchableError(rt->current_exception))
+                        JS_FreeValue(ctx, JS_GetException(ctx));
                 }
+            }
+            if (JS_IsUncatchableError(rt->current_exception)) {
+                i++;
+                goto fail;
             }
         } else {
             /* func_name_str is UTF-8 encoded if needed */
@@ -9221,6 +9427,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 dbuf_printf(&dbuf, " (native)");
             }
             dbuf_putc(&dbuf, '\n');
+            if (JS_IsUncatchableError(rt->current_exception))
+                goto fail;
         }
         i++;
 
@@ -9249,24 +9457,36 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             JS_FreeValue(ctx, csd[k].func);
             JS_FreeValue(ctx, csd[k].func_name);
         }
+        i = 0;
+        if (JS_IsUncatchableError(rt->current_exception)) {
+            JS_FreeValue(ctx, stack);
+            goto fail;
+        }
         JSValueConst args[] = {
             error_obj,
             stack,
         };
         JSValue stack2 = JS_Call(ctx, prepare, ctx->error_ctor, countof(args), args);
         JS_FreeValue(ctx, stack);
+        if (JS_IsUncatchableError(rt->current_exception)) {
+            JS_FreeValue(ctx, stack2);
+            goto fail;
+        }
         if (JS_IsException(stack2))
             stack = JS_NULL;
         else
             stack = stack2;
-        JS_FreeValue(ctx, prepare);
         JS_Throw(ctx, saved_exception);
+        saved_exception = JS_UNINITIALIZED;
     } else {
         if (dbuf_error(&dbuf))
             stack = JS_NULL;
         else
             stack = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
-        dbuf_free(&dbuf);
+        if (JS_IsUncatchableError(rt->current_exception)) {
+            JS_FreeValue(ctx, stack);
+            goto fail;
+        }
     }
 
     if (JS_IsUndefined(ctx->error_back_trace))
@@ -9289,8 +9509,26 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_FreeValue(ctx, stack);
     }
 
+    JS_FreeValue(ctx, prepare);
+    dbuf_free(&dbuf);
     JS_FreeValue(ctx, error_obj);
     rt->in_build_stack_trace = false;
+    return JS_IsUncatchableError(rt->current_exception) ? -1 : 0;
+ fail:
+    if (has_prepare) {
+        while (i > 0) {
+            i--;
+            JS_FreeValue(ctx, csd[i].filename);
+            JS_FreeValue(ctx, csd[i].func);
+            JS_FreeValue(ctx, csd[i].func_name);
+        }
+    }
+    JS_FreeValue(ctx, saved_exception);
+    JS_FreeValue(ctx, prepare);
+    JS_FreeValue(ctx, error_obj);
+    dbuf_free(&dbuf);
+    rt->in_build_stack_trace = false;
+    return -1;
 }
 
 void __dbg_stack(JSRuntime *rt)
@@ -9355,7 +9593,10 @@ JSValue JS_NewError(JSContext *ctx)
     JSValue obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -9379,8 +9620,11 @@ static JSValue JS_MakeError2(JSContext *ctx, JSErrorEnum error_num,
         JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, msg,
                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     }
-    if (add_backtrace)
-        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    if (add_backtrace &&
+        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -9403,6 +9647,8 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
 
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
     if (unlikely(JS_IsException(obj))) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
         /* out of memory: throw JS_NULL to avoid recursing */
         obj = JS_NULL;
     }
@@ -9605,19 +9851,53 @@ static JSValue JS_ThrowTypeErrorInvalidClass(JSContext *ctx, int class_id)
 
 static void JS_ThrowInterrupted(JSContext *ctx)
 {
-    JS_ThrowInternalError(ctx, "interrupted");
-    JS_SetUncatchableError(ctx, ctx->rt->current_exception);
+    JSRuntime *rt = ctx->rt;
+    JSExecutionScope *scope = rt->requested_execution_interrupt;
+    JSValue exception;
+    rt->requested_execution_interrupt = NULL;
+    exception = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
+    if (JS_IsException(exception)) {
+        js_clear_execution_interrupt(rt);
+        JS_FreeExecutionScope(rt, scope);
+        return;
+    }
+    JS_SetUncatchableError(ctx, exception);
+    JS_Throw(ctx, exception);
+    js_clear_execution_interrupt(rt);
+    if (scope && JS_IsObject(rt->current_exception)) {
+        rt->execution_interrupt_scope = scope;
+        rt->execution_interrupt = js_dup(rt->current_exception);
+    } else {
+        JS_FreeExecutionScope(rt, scope);
+    }
+}
+
+JSValue JS_ThrowExecutionScopeInterrupt(JSContext *ctx, JSExecutionScope *scope)
+{
+    JS_RequestExecutionScopeInterrupt(ctx, scope);
+    JS_ThrowInterrupted(ctx);
+    return JS_EXCEPTION;
+}
+
+static int js_check_interrupt_handler(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JS_FreeExecutionScope(rt, rt->requested_execution_interrupt);
+    rt->requested_execution_interrupt = NULL;
+    if (rt->interrupt_handler &&
+        rt->interrupt_handler(ctx, rt->interrupt_opaque))
+        return 1;
+    JS_FreeExecutionScope(rt, rt->requested_execution_interrupt);
+    rt->requested_execution_interrupt = NULL;
+    return 0;
 }
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
-    JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
-    if (rt->interrupt_handler) {
-        if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
-            JS_ThrowInterrupted(ctx);
-            return -1;
-        }
+    if (js_check_interrupt_handler(ctx)) {
+        JS_ThrowInterrupted(ctx);
+        return -1;
     }
     return 0;
 }
@@ -11995,6 +12275,8 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
         case JS_CLASS_FLOAT64_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val)) {
             ta_cvt_fail:
+                if (JS_IsUncatchableError(ctx->rt->current_exception))
+                    return -1;
                 if (flags & JS_PROP_REFLECT_DEFINE_PROPERTY) {
                     JS_FreeValue(ctx, JS_GetException(ctx));
                     return false;
@@ -18258,6 +18540,8 @@ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
     int res;
 
     if (is_exception_pending) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return -1;
         ex_obj = ctx->rt->current_exception;
         ctx->rt->current_exception = JS_UNINITIALIZED;
         res = -1;
@@ -18285,7 +18569,10 @@ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
     JS_FreeValue(ctx, ret);
  done:
     if (is_exception_pending) {
-        JS_Throw(ctx, ex_obj);
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            JS_FreeValue(ctx, ex_obj);
+        else
+            JS_Throw(ctx, ex_obj);
     }
     return res;
 }
@@ -19058,6 +19345,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
+    sf->execution_scope = rt->execution_scope;
     rt->current_stack_frame = sf;
     ctx = p->u.cfunc.realm; /* change the current realm */
 
@@ -19286,6 +19574,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
+            sf->execution_scope = rt->execution_scope;
             rt->current_stack_frame = sf;
             if (s->throw_flag)
                 goto exception;
@@ -19356,6 +19645,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
+    sf->execution_scope = rt->execution_scope;
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
@@ -20621,6 +20911,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 sf->cur_pc = pc;
                 ret = JS_Call(ctx, method, val, 0, NULL);
                 if (JS_IsException(ret)) {
+                    if (JS_IsUncatchableError(rt->current_exception))
+                        goto exception;
                     JSValue new_error = JS_GetException(ctx);
                     if (!JS_IsUninitialized(error_state)) {
                         JSValue se;
@@ -20629,6 +20921,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         JS_FreeValue(ctx, new_error);
                         JS_FreeValue(ctx, error_state);
                         if (JS_IsException(se)) {
+                            sp[-1] = JS_UNINITIALIZED;
+                            if (JS_IsUncatchableError(rt->current_exception))
+                                goto exception;
                             sp[-1] = JS_GetException(ctx);
                         } else {
                             sp[-1] = se;
@@ -20679,6 +20974,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_FreeValue(ctx, new_error);
                     JS_FreeValue(ctx, error_state);
                     if (JS_IsException(se)) {
+                        sp[-1] = JS_UNINITIALIZED;
+                        if (JS_IsUncatchableError(rt->current_exception))
+                            goto exception;
                         sp[-1] = JS_GetException(ctx);
                     } else {
                         sp[-1] = se;
@@ -22169,6 +22467,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_FreeValue(ctx, sp[-1]); /* drop the next method */
                     sp--;
                     JS_IteratorClose(ctx, sp[-1], true);
+                    if (JS_IsUncatchableError(rt->current_exception))
+                        break;
                 } else {
                     if (unlikely(ctx->debug_throw_hook)) {
                         ctx->debug_throw_hook(ctx, rt->current_exception,
@@ -22185,6 +22485,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
         }
         if (unlikely(ctx->debug_throw_hook) &&
+            !JS_IsUncatchableError(rt->current_exception) &&
             !JS_IsUninitialized(rt->current_exception)) {
             ctx->debug_throw_hook(ctx, rt->current_exception,
                                   JS_DEBUG_THROW_UNCAUGHT_IN_FRAME,
@@ -22714,6 +23015,7 @@ static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s)
 
 static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s)
 {
+    js_execution_node_free(rt, &s->execution);
     js_async_function_terminate(rt, s);
     JS_FreeValueRT(rt, s->resolving_funcs[0]);
     JS_FreeValueRT(rt, s->resolving_funcs[1]);
@@ -22777,6 +23079,11 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
 {
     bool is_success = true;
     JSValue func_ret, ret2;
+    JSExecutionScope *previous;
+
+    if (!s->is_active || JS_IsExecutionScopeCancelled(s->execution.scope))
+        return true;
+    previous = JS_SetExecutionScope(ctx->rt, s->execution.scope);
 
     func_ret = async_func_resume(ctx, &s->func_state);
     if (JS_IsException(func_ret)) {
@@ -22839,6 +23146,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
                 goto fail;
         }
     }
+    JS_SetExecutionScope(ctx->rt, previous);
     return is_success;
 }
 
@@ -22852,6 +23160,9 @@ static JSValue js_async_function_resolve_call(JSContext *ctx,
     JSAsyncFunctionData *s = p->u.async_function_data;
     bool is_reject = p->class_id - JS_CLASS_ASYNC_FUNCTION_RESOLVE;
     JSValueConst arg;
+
+    if (!s->is_active || JS_IsExecutionScopeCancelled(s->execution.scope))
+        return JS_UNDEFINED;
 
     if (argc > 0)
         arg = argv[0];
@@ -22881,6 +23192,8 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     JS_REF_COUNT(s) = 1;
     add_gc_object(ctx->rt, &s->header, JS_GC_OBJ_TYPE_ASYNC_FUNCTION);
+    js_execution_node_init(&s->execution, ctx->rt->execution_scope,
+                           JS_EXECUTION_NODE_ASYNC_FUNCTION);
     s->is_active = false;
     s->resolving_funcs[0] = JS_UNDEFINED;
     s->resolving_funcs[1] = JS_UNDEFINED;
@@ -22921,6 +23234,7 @@ typedef enum JSAsyncGeneratorStateEnum {
 
 typedef struct JSAsyncGeneratorRequest {
     struct list_head link;
+    JSExecutionScope *scope;
     /* completion */
     int completion_type; /* GEN_MAGIC_x */
     JSValue result;
@@ -22931,6 +23245,7 @@ typedef struct JSAsyncGeneratorRequest {
 
 typedef struct JSAsyncGeneratorData {
     JSObject *generator; /* back pointer to the object (const) */
+    JSExecutionNode execution;
     JSAsyncGeneratorStateEnum state;
     JSAsyncFunctionState func_state;
     struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
@@ -22942,12 +23257,15 @@ static void js_async_generator_free(JSRuntime *rt,
     struct list_head *el, *el1;
     JSAsyncGeneratorRequest *req;
 
+    js_execution_node_free(rt, &s->execution);
+
     list_for_each_safe(el, el1, &s->queue) {
         req = list_entry(el, JSAsyncGeneratorRequest, link);
         JS_FreeValueRT(rt, req->result);
         JS_FreeValueRT(rt, req->promise);
         JS_FreeValueRT(rt, req->resolving_funcs[0]);
         JS_FreeValueRT(rt, req->resolving_funcs[1]);
+        JS_FreeExecutionScope(rt, req->scope);
         js_free_rt(rt, req);
     }
     if (s->state != JS_ASYNC_GENERATOR_STATE_COMPLETED &&
@@ -23067,6 +23385,7 @@ static void js_async_generator_resolve_or_reject(JSContext *ctx,
     JS_FreeValue(ctx, next->promise);
     JS_FreeValue(ctx, next->resolving_funcs[0]);
     JS_FreeValue(ctx, next->resolving_funcs[1]);
+    JS_FreeExecutionScope(ctx->rt, next->scope);
     js_free(ctx, next);
 }
 
@@ -23111,6 +23430,8 @@ static int js_async_generator_completed_return(JSContext *ctx,
     // A poisoned .constructor property is observable and the resulting
     // exception should be delivered to the catch handler.
     if (JS_IsException(promise)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return -1;
         JSValue err = JS_GetException(ctx);
         promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&err),
                                      /*is_reject*/1);
@@ -23141,11 +23462,27 @@ static void js_async_generator_resume_next(JSContext *ctx,
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
+    JSExecutionScope *previous, *current = NULL;
+
+    if (JS_IsExecutionScopeCancelled(s->execution.scope))
+        return;
+    previous = ctx->rt->execution_scope;
 
     for(;;) {
         if (list_empty(&s->queue))
             break;
         next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
+        JS_SetExecutionScope(ctx->rt, previous);
+        JS_FreeExecutionScope(ctx->rt, current);
+        current = JS_DupExecutionScope(next->scope);
+        JS_SetExecutionScope(ctx->rt, current);
+        js_execution_node_free(ctx->rt, &s->execution);
+        js_execution_node_init(&s->execution, current,
+                               JS_EXECUTION_NODE_ASYNC_GENERATOR);
+        if (JS_IsExecutionScopeCancelled(current)) {
+            js_async_generator_reject(ctx, s, JS_UNDEFINED);
+            continue;
+        }
         switch(s->state) {
         case JS_ASYNC_GENERATOR_STATE_EXECUTING:
             /* only happens when restarting execution after await() */
@@ -23190,6 +23527,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
         resume_exec:
             func_ret = async_func_resume(ctx, &s->func_state);
             if (JS_IsException(func_ret)) {
+                if (JS_IsUncatchableError(ctx->rt->current_exception))
+                    goto done;
                 value = JS_GetException(ctx);
                 js_async_generator_complete(ctx, s);
                 js_async_generator_reject(ctx, s, value);
@@ -23235,7 +23574,12 @@ static void js_async_generator_resume_next(JSContext *ctx,
             abort();
         }
     }
- done: ;
+ done:
+    if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING &&
+        s->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
+        js_execution_node_free(ctx->rt, &s->execution);
+    JS_SetExecutionScope(ctx->rt, previous);
+    JS_FreeExecutionScope(ctx->rt, current);
 }
 
 static JSValue js_async_generator_resolve_function(JSContext *ctx,
@@ -23248,6 +23592,9 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
     JSValueConst arg = argv[0];
 
     /* XXX: what if s == NULL */
+
+    if (JS_IsExecutionScopeCancelled(s->execution.scope))
+        return JS_UNDEFINED;
 
     if (magic >= 2) {
         /* resume next case in AWAITING_RETURN state */
@@ -23270,7 +23617,7 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
         }
         js_async_generator_resume_next(ctx, s);
     }
-    return JS_UNDEFINED;
+    return JS_HasException(ctx) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
 /* magic = GEN_MAGIC_x */
@@ -23305,9 +23652,18 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     req->promise = js_dup(promise);
     req->resolving_funcs[0] = resolving_funcs[0];
     req->resolving_funcs[1] = resolving_funcs[1];
+    req->scope = JS_DupExecutionScope(ctx->rt->execution_scope);
     list_add_tail(&req->link, &s->queue);
+    if (JS_IsExecutionScopeCancelled(s->execution.scope)) {
+        js_async_generator_reject(ctx, s, JS_UNDEFINED);
+        return promise;
+    }
     if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
         js_async_generator_resume_next(ctx, s);
+    }
+    if (JS_HasException(ctx)) {
+        JS_FreeValue(ctx, promise);
+        return JS_EXCEPTION;
     }
     return promise;
  fail:
@@ -23329,6 +23685,8 @@ static JSValue js_async_generator_function_call(JSContext *ctx,
     s = js_mallocz(ctx, sizeof(*s));
     if (!s)
         return JS_EXCEPTION;
+    js_execution_node_init(&s->execution, NULL,
+                           JS_EXECUTION_NODE_ASYNC_GENERATOR);
     s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
     init_list_head(&s->queue);
     if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
@@ -32885,6 +33243,7 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     JSModuleDef *m;
     char *cname;
     JSAtom module_name;
+    JSExecutionScope *previous = JS_SetExecutionScope(rt, NULL);
 
     if (!rt->normalize_u.module_normalize_func &&
         !rt->normalize_u.module_normalize_func2 &&
@@ -32902,13 +33261,16 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
         cname = rt->normalize_u.module_normalize_func(ctx, base_cname, cname1,
                                                       rt->module_loader_opaque);
     }
-    if (!cname)
-        return NULL;
+    if (!cname) {
+        m = NULL;
+        goto done;
+    }
 
     module_name = JS_NewAtom(ctx, cname);
     if (module_name == JS_ATOM_NULL) {
         js_free(ctx, cname);
-        return NULL;
+        m = NULL;
+        goto done;
     }
 
     /* first look at the loaded modules */
@@ -32916,12 +33278,13 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     if (m) {
         js_free(ctx, cname);
         JS_FreeAtom(ctx, module_name);
-        return m;
+        goto done;
     }
     if (JS_HasException(ctx)) {
         js_free(ctx, cname);
         JS_FreeAtom(ctx, module_name);
-        return NULL;
+        m = NULL;
+        goto done;
     }
 
     JS_FreeAtom(ctx, module_name);
@@ -32933,7 +33296,8 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
         JS_ThrowReferenceError(ctx, "could not load module '%s'",
                                cname);
         js_free(ctx, cname);
-        return NULL;
+        m = NULL;
+        goto done;
     }
 
     if (rt->module_loader_has_attr) {
@@ -32953,7 +33317,22 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     if (m && JS_IsObject(attributes) && JS_IsUndefined(m->attributes))
         m->attributes = js_dup(attributes);
     js_free(ctx, cname);
+ done:
+    JS_SetExecutionScope(rt, previous);
     return m;
+}
+
+static int js_check_module_attributes(JSContext *ctx, JSValueConst attributes)
+{
+    JSRuntime *rt = ctx->rt;
+    JSExecutionScope *previous;
+    int result;
+    if (!rt->module_check_attrs)
+        return 0;
+    previous = JS_SetExecutionScope(rt, NULL);
+    result = rt->module_check_attrs(ctx, rt->module_loader_opaque, attributes);
+    JS_SetExecutionScope(rt, previous);
+    return result;
 }
 
 static JSModuleDef *js_host_resolve_imported_module_atom(JSContext *ctx,
@@ -34895,8 +35274,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                 }
             }
             JS_FreePropertyEnum(ctx, atoms, atoms_len);
-            if (ctx->rt->module_check_attrs &&
-                ctx->rt->module_check_attrs(ctx, ctx->rt->module_loader_opaque, attributes) < 0) {
+            if (js_check_module_attributes(ctx, attributes) < 0) {
                 goto exception;
             }
             JS_FreeValue(ctx, attributes_obj);
@@ -35281,6 +35659,7 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
     JSValue promise = JS_UNDEFINED, token = JS_UNDEFINED;
     JSValue resolve_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
     JSValue ret_val;
+    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt, NULL);
 
     promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
     if (JS_IsException(promise))
@@ -35302,6 +35681,7 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
     JS_FreeValue(ctx, resolve_funcs[0]);
     JS_FreeValue(ctx, resolve_funcs[1]);
     JS_FreeValue(ctx, promise);
+    JS_SetExecutionScope(ctx->rt, previous);
     return 0;
 
  fail:
@@ -35311,6 +35691,7 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
     JS_FreeValue(ctx, resolve_funcs[0]);
     JS_FreeValue(ctx, resolve_funcs[1]);
     JS_FreeValue(ctx, promise);
+    JS_SetExecutionScope(ctx->rt, previous);
     return -1;
 }
 
@@ -35318,6 +35699,7 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
 static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
                                   JSValue *pvalue)
 {
+    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt, NULL);
     if (m->init_func) {
         /* C module init : no asynchronous execution */
         if (m->init_func(ctx, m) < 0)
@@ -35338,16 +35720,19 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
             // promise as handled so it's not also surfaced as an unhandled rejection
             js_promise_set_handled(ctx, promise);
             JS_FreeValue(ctx, promise);
+            JS_SetExecutionScope(ctx->rt, previous);
             return -1;
         } else {
             JS_FreeValue(ctx, promise);
             JS_ThrowTypeError(ctx, "promise is pending");
         fail:
             *pvalue = JS_GetException(ctx);
+            JS_SetExecutionScope(ctx->rt, previous);
             return -1;
         }
     }
     *pvalue = JS_UNDEFINED;
+    JS_SetExecutionScope(ctx->rt, previous);
     return 0;
 }
 
@@ -35475,6 +35860,7 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
 {
     JSModuleDef *m1, *stack_top;
     JSValue ret_val, result;
+    JSExecutionScope *previous;
 
     assert(m->status == JS_MODULE_STATUS_LINKED ||
            m->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
@@ -35486,9 +35872,12 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     /* a promise may be created only on the cycle_root of a cycle */
     if (!JS_IsUndefined(m->promise))
         return js_dup(m->promise);
+    previous = JS_SetExecutionScope(ctx->rt, NULL);
     m->promise = JS_NewPromiseCapability(ctx, m->resolving_funcs);
-    if (JS_IsException(m->promise))
+    if (JS_IsException(m->promise)) {
+        JS_SetExecutionScope(ctx->rt, previous);
         return JS_EXCEPTION;
+    }
 
     stack_top = NULL;
     if (js_inner_module_evaluation(ctx, m, 0, &stack_top, &result) < 0) {
@@ -35520,6 +35909,7 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
         }
         assert(stack_top == NULL);
     }
+    JS_SetExecutionScope(ctx->rt, previous);
     return js_dup(m->promise);
 }
 
@@ -35603,8 +35993,7 @@ static __exception int js_parse_with_clause(JSParseState *s, JSValue *pattribute
     }
     /* check attributes validity if checker function provided */
     if (!JS_IsUndefined(*pattributes) &&
-        ctx->rt->module_check_attrs &&
-        ctx->rt->module_check_attrs(ctx, ctx->rt->module_loader_opaque, *pattributes) < 0) {
+        js_check_module_attributes(ctx, *pattributes) < 0) {
         return -1;
     }
     return js_parse_expect(s, '}');
@@ -45143,7 +45532,8 @@ static JSValue js_global_queueMicrotask(JSContext *ctx, JSValueConst this_val,
 {
     if (check_function(ctx, argv[0]))
         return JS_EXCEPTION;
-    if (JS_EnqueueJob(ctx, js_microtask_job, 1, &argv[0]))
+    if (js_enqueue_job(ctx, js_microtask_job, 1, &argv[0],
+                        ctx->rt->execution_scope))
         return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
@@ -46923,7 +47313,9 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
     }
 
     /* skip the Error() function in the backtrace */
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
+                        JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) < 0)
+        goto exception;
     return obj;
  exception:
     JS_FreeValue(ctx, obj);
@@ -47058,8 +47450,9 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
     JSValueConst v = argv[0];
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
-    build_backtrace(ctx, v, argv[1], NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL|JS_BACKTRACE_FLAG_FILTER_FUNC);
-    return JS_UNDEFINED;
+    return build_backtrace(ctx, v, argv[1], NULL, 0, 0,
+                            JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL | JS_BACKTRACE_FLAG_FILTER_FUNC) < 0
+        ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
 static const JSCFunctionListEntry js_error_funcs[] = {
@@ -50065,6 +50458,8 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
 
     method = JS_GetProperty(ctx, this_val, JS_ATOM_return);
     if (JS_IsException(method)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
         JSValue exc = JS_GetException(ctx);
         JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
         JS_FreeValue(ctx, exc);
@@ -50076,6 +50471,8 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
     ret = JS_Call(ctx, method, this_val, 0, NULL);
     JS_FreeValue(ctx, method);
     if (JS_IsException(ret)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
         JSValue exc = JS_GetException(ctx);
         JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
         JS_FreeValue(ctx, exc);
@@ -50374,7 +50771,8 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
                 goto inner_fail;
             if (*pdone) {
                 *pdone = false; // The outer iterator must continue.
-                JS_IteratorClose(ctx, it->inner, false);
+                if (JS_IteratorClose(ctx, it->inner, false))
+                    goto inner_fail;
                 JS_FreeValue(ctx, it->inner);
                 it->inner = JS_UNDEFINED;
                 goto flat_map_again;
@@ -53735,9 +54133,7 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 int lre_check_timeout(void *opaque)
 {
     JSContext *ctx = opaque;
-    JSRuntime *rt = ctx->rt;
-    return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+    return js_check_interrupt_handler(ctx);
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
@@ -58979,8 +59375,11 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValue(ctx, obj, JS_ATOM_suppressed, js_dup(suppressed),
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
-                    JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
+                        JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -59021,12 +59420,21 @@ static int js_dispose_resources(JSContext *ctx, JSDisposableStack *ds,
         res->value = JS_UNDEFINED;
         res->method = JS_UNDEFINED;
         if (JS_IsException(ret)) {
+            if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+                JS_FreeValue(ctx, error);
+                ds->resource_count = i;
+                return -1;
+            }
             JSValue new_error = JS_GetException(ctx);
             if (has_error) {
                 JSValue suppressed = js_new_suppressed_error(ctx, new_error, error);
                 JS_FreeValue(ctx, new_error);
                 JS_FreeValue(ctx, error);
                 if (JS_IsException(suppressed)) {
+                    if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+                        ds->resource_count = i;
+                        return -1;
+                    }
                     error = JS_GetException(ctx);
                 } else {
                     error = suppressed;
@@ -59334,6 +59742,8 @@ static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
     }
 
     if (JS_IsException(ret)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
         JSValue new_err = JS_GetException(ctx);
         if (has_prev_err) {
             JSValue se = js_new_suppressed_error(ctx, new_err, argv[0]);
@@ -59438,6 +59848,8 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
                     break;
                 }
                 if (JS_IsException(ret)) {
+                    if (JS_IsUncatchableError(ctx->rt->current_exception))
+                        goto async_dispose_fail;
                     JSValue err = JS_GetException(ctx);
                     chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
                                                vc(&err), /*is_reject*/1);
@@ -59600,6 +60012,8 @@ static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
 /* Promise */
 
 typedef struct JSPromiseData {
+    JSExecutionNode execution;
+    JSObject *promise;
     JSPromiseStateEnum promise_state;
     /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
     struct list_head promise_reactions[2];
@@ -59619,6 +60033,7 @@ typedef struct JSPromiseFunctionData {
 
 typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
+    JSExecutionScope *scope;
     JSValue resolving_funcs[2];
     JSValue handler;
 } JSPromiseReactionData;
@@ -59685,6 +60100,7 @@ static int js_create_resolving_functions(JSContext *ctx, JSValue *args,
 static void promise_reaction_data_free(JSRuntime *rt,
                                        JSPromiseReactionData *rd)
 {
+    JS_FreeExecutionScope(rt, rd->scope);
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
@@ -59781,6 +60197,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
 
     if (!s || s->promise_state != JS_PROMISE_PENDING)
         return; /* should never happen */
+    js_execution_node_unlink(&s->execution);
     set_value(ctx, &s->promise_result, js_dup(value));
     s->promise_state = JS_PROMISE_FULFILLED + is_reject;
 
@@ -59795,7 +60212,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->scope);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -59813,11 +60230,108 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
      * from inside the hook lands behind them, matching V8's ordering. */
     {
         JSRuntime *rt = ctx->rt;
-        if (rt->promise_hook) {
+        if (rt->promise_hook && !rt->execution_scope_cancel_depth) {
             rt->promise_hook(ctx, JS_PROMISE_HOOK_RESOLVE, promise,
                              JS_UNDEFINED, rt->promise_hook_opaque);
         }
     }
+}
+
+static void js_cancel_promise_value(JSContext *ctx, JSValueConst promise,
+                                     JSValueConst reason)
+{
+    JSPromiseData *data = JS_GetOpaque(promise, JS_CLASS_PROMISE);
+    if (!data || data->promise_state != JS_PROMISE_PENDING)
+        return;
+    ctx->rt->execution_scope_cancel_depth++;
+    js_promise_set_handled(ctx, promise);
+    fulfill_or_reject_promise(ctx, promise, reason, true);
+    ctx->rt->execution_scope_cancel_depth--;
+}
+
+static void js_cancel_promise(JSContext *ctx, JSValueConst reject,
+                               JSValueConst reason)
+{
+    JSPromiseFunctionData *resolver;
+    JSPromiseData *promise;
+    if (JS_GetClassID(reject) != JS_CLASS_PROMISE_RESOLVE_FUNCTION + 1)
+        return;
+    resolver = JS_VALUE_GET_OBJ(reject)->u.promise_function_data;
+    if (!resolver)
+        return;
+    promise = JS_GetOpaque(resolver->promise, JS_CLASS_PROMISE);
+    if (!promise || promise->promise_state != JS_PROMISE_PENDING)
+        return;
+    resolver->presolved->already_resolved = true;
+    js_cancel_promise_value(ctx, resolver->promise, reason);
+}
+
+int JS_CancelExecutionScope(JSContext *ctx, JSExecutionScope *scope,
+                           JSValueConst reason)
+{
+    JSRuntime *rt = ctx->rt;
+    JSExecutionScope *previous;
+
+    if (!scope || scope->cancelled)
+        return 0;
+    JS_DupExecutionScope(scope);
+    scope->cancelled = true;
+    previous = JS_SetExecutionScope(rt, NULL);
+    rt->execution_scope_cancel_depth++;
+    while (!list_empty(&scope->nodes)) {
+        JSExecutionNode *node = list_entry(scope->nodes.next,
+                                           JSExecutionNode, link);
+        js_execution_node_unlink(node);
+        switch (node->kind) {
+        case JS_EXECUTION_NODE_ASYNC_FUNCTION: {
+            JSAsyncFunctionData *function = container_of(node,
+                                                         JSAsyncFunctionData,
+                                                         execution);
+            JS_REF_COUNT(function)++;
+            js_cancel_promise(ctx, function->resolving_funcs[1], reason);
+            js_async_function_terminate(rt, function);
+            js_async_function_free(rt, function);
+            break;
+        }
+        case JS_EXECUTION_NODE_ASYNC_GENERATOR: {
+            JSAsyncGeneratorData *generator = container_of(node,
+                                                           JSAsyncGeneratorData,
+                                                           execution);
+            JSValue owner = js_dup(JS_MKPTR(JS_TAG_OBJECT, generator->generator));
+            bool has_frame = generator->state != JS_ASYNC_GENERATOR_STATE_COMPLETED &&
+                             generator->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
+            generator->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
+            if (has_frame)
+                async_func_free(rt, &generator->func_state);
+            while (!list_empty(&generator->queue)) {
+                JSAsyncGeneratorRequest *request = list_entry(generator->queue.next,
+                                                               JSAsyncGeneratorRequest,
+                                                               link);
+                list_del(&request->link);
+                js_cancel_promise(ctx, request->resolving_funcs[1], reason);
+                JS_FreeValue(ctx, request->result);
+                JS_FreeValue(ctx, request->promise);
+                JS_FreeValue(ctx, request->resolving_funcs[0]);
+                JS_FreeValue(ctx, request->resolving_funcs[1]);
+                JS_FreeExecutionScope(rt, request->scope);
+                js_free(ctx, request);
+            }
+            JS_FreeValue(ctx, owner);
+            break;
+        }
+        case JS_EXECUTION_NODE_PROMISE: {
+            JSPromiseData *promise = container_of(node, JSPromiseData, execution);
+            JSValue owner = js_dup(JS_MKPTR(JS_TAG_OBJECT, promise->promise));
+            js_cancel_promise_value(ctx, owner, reason);
+            JS_FreeValue(ctx, owner);
+            break;
+        }
+        }
+    }
+    rt->execution_scope_cancel_depth--;
+    JS_SetExecutionScope(rt, previous);
+    JS_FreeExecutionScope(rt, scope);
+    return JS_HasException(ctx) ? -1 : 0;
 }
 
 static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
@@ -59845,7 +60359,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
-    if (JS_IsException(res)) {
+    if (JS_IsException(res) &&
+        !JS_IsUncatchableError(ctx->rt->current_exception)) {
         JSValue error = JS_GetException(ctx);
         res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -59942,6 +60457,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
     s = p->u.promise_function_data;
     if (!s || s->presolved->already_resolved)
         return JS_UNDEFINED;
+    if (JS_PromiseState(ctx, s->promise) != JS_PROMISE_PENDING)
+        return JS_UNDEFINED;
     s->presolved->already_resolved = true;
     is_reject = p->class_id - JS_CLASS_PROMISE_RESOLVE_FUNCTION;
     if (argc > 0)
@@ -59965,6 +60482,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
     if (JS_IsException(then)) {
         JSValue error;
     fail_reject:
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
         error = JS_GetException(ctx);
         fulfill_or_reject_promise(ctx, s->promise, error, true);
         JS_FreeValue(ctx, error);
@@ -59976,7 +60495,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
         args[0] = s->promise;
         args[1] = resolution;
         args[2] = then;
-        JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args);
+        js_enqueue_job(ctx, js_promise_resolve_thenable_job, 3, args,
+                        ctx->rt->execution_scope);
         JS_FreeValue(ctx, then);
     }
     return JS_UNDEFINED;
@@ -59990,6 +60510,7 @@ static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
 
     if (!s)
         return;
+    js_execution_node_free(rt, &s->execution);
     for(i = 0; i < 2; i++) {
         list_for_each_safe(el, el1, &s->promise_reactions[i]) {
             JSPromiseReactionData *rd =
@@ -60044,6 +60565,9 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
     init_list_head(&s->promise_reactions[0]);
     init_list_head(&s->promise_reactions[1]);
     s->promise_result = JS_UNDEFINED;
+    s->promise = JS_VALUE_GET_OBJ(obj);
+    js_execution_node_init(&s->execution, ctx->rt->execution_scope,
+                           JS_EXECUTION_NODE_PROMISE);
     JS_SetOpaqueInternal(obj, s);
     if (js_create_resolving_functions(ctx, resolving_funcs, obj)) {
         JS_FreeValue(ctx, obj);
@@ -60076,6 +60600,8 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
     ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
     if (JS_IsException(ret)) {
         JSValue ret2, error;
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            goto fail;
         error = JS_GetException(ctx);
         ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -60273,6 +60799,12 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
         return result_promise;
     ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
     if (JS_IsException(ret)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+            JS_FreeValue(ctx, resolving_funcs[0]);
+            JS_FreeValue(ctx, resolving_funcs[1]);
+            JS_FreeValue(ctx, result_promise);
+            return JS_EXCEPTION;
+        }
         is_reject = 1;
         ret = JS_GetException(ctx);
     }
@@ -60406,6 +60938,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -60547,6 +61081,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -60613,6 +61149,7 @@ static __exception int perform_promise_then(JSContext *ctx,
                 promise_reaction_data_free(ctx->rt, rd_array[0]);
             return -1;
         }
+        rd->scope = JS_DupExecutionScope(ctx->rt->execution_scope);
         for(j = 0; j < 2; j++)
             rd->resolving_funcs[j] = js_dup(cap_resolving_funcs[j]);
         handler = resolve_reject[i];
@@ -60634,7 +61171,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        if (JS_EnqueueJob(ctx, promise_reaction_job, 5, args) < 0) {
+        if (js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->scope) < 0) {
             for(i = 0; i < 2; i++)
                 promise_reaction_data_free(ctx->rt, rd_array[i]);
             return -1;
@@ -60645,6 +61182,16 @@ static __exception int perform_promise_then(JSContext *ctx,
     }
     s->is_handled = true;
     return 0;
+}
+
+int JS_ObservePromise(JSContext *ctx, JSValueConst promise,
+                      JSValueConst on_fulfilled, JSValueConst on_rejected)
+{
+    JSValueConst handlers[2] = { on_fulfilled, on_rejected };
+    JSValueConst resolving_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    if (!JS_GetOpaque2(ctx, promise, JS_CLASS_PROMISE))
+        return -1;
+    return perform_promise_then(ctx, promise, handlers, resolving_funcs);
 }
 
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
@@ -60913,11 +61460,12 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
                 err = js_create_iterator_result(ctx, js_dup(argv[0]), true);
                 is_reject = 0;
             } else if (JS_IteratorClose(ctx, s->sync_iter, false)) {
-                err = JS_GetException(ctx);
-                is_reject = 1;
+                goto reject;
             } else {
                 err = JS_MakeError2(ctx, JS_TYPE_ERROR, /*add_backtrace*/true,
                                     "throw is not a method");
+                if (JS_IsException(err))
+                    goto reject;
                 is_reject = 1;
             }
             goto done_resolve;
@@ -60939,6 +61487,12 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
     if (JS_IsException(value)) {
         JSValue res2;
     reject:
+        if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+            JS_FreeValue(ctx, resolving_funcs[0]);
+            JS_FreeValue(ctx, resolving_funcs[1]);
+            JS_FreeValue(ctx, promise);
+            return JS_EXCEPTION;
+        }
         err = JS_GetException(ctx);
         is_reject = 1;
     done_resolve:
@@ -68273,7 +68827,8 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
     s->message = message;
     s->code = -1;
     JS_SetOpaqueInternal(obj, s);
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags) < 0)
+        goto fail1;
     return obj;
 fail3:
     JS_FreeValue(ctx, name);

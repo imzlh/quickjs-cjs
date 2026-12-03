@@ -158,6 +158,7 @@ extern "C" {
 #undef QUICKJS_NG_PLAT_WIN32
 
 typedef struct JSRuntime JSRuntime;
+typedef struct JSExecutionScope JSExecutionScope;
 typedef struct JSContext JSContext;
 typedef struct JSObject JSObject;
 typedef uint32_t JSClassID;
@@ -1381,6 +1382,31 @@ JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
 typedef void JSScriptBoundaryHook(JSRuntime *rt, void *opaque);
 JS_EXTERN void JS_SetScriptBoundaryHook(JSRuntime *rt, JSScriptBoundaryHook *hook, void *opaque);
 
+JS_EXTERN JSExecutionScope *JS_NewExecutionScope(JSRuntime *rt);
+JS_EXTERN JSExecutionScope *JS_DupExecutionScope(JSExecutionScope *scope);
+JS_EXTERN void JS_FreeExecutionScope(JSRuntime *rt, JSExecutionScope *scope);
+JS_EXTERN JSExecutionScope *JS_GetExecutionScope(JSRuntime *rt);
+/* Both the installed scope and the returned previous scope are borrowed. */
+JS_EXTERN JSExecutionScope *JS_SetExecutionScope(JSRuntime *rt, JSExecutionScope *scope);
+JS_EXTERN bool JS_IsExecutionScopeCancelled(const JSExecutionScope *scope);
+JS_EXTERN bool JS_IsExecutionScopeRunning(JSRuntime *rt, JSExecutionScope *scope);
+/* Only call from an interrupt handler immediately before returning nonzero. */
+JS_EXTERN void JS_RequestExecutionScopeInterrupt(JSContext *ctx,
+                                                JSExecutionScope *scope);
+JS_EXTERN JSValue JS_ThrowExecutionScopeInterrupt(JSContext *ctx,
+                                                  JSExecutionScope *scope);
+JS_EXTERN JSValue JS_TakeExecutionScopeInterrupt(JSContext *ctx,
+                                                 JSExecutionScope *scope);
+/* Call on the runtime thread, after execution in this scope has unwound. */
+JS_EXTERN int JS_CancelExecutionScope(JSContext *ctx, JSExecutionScope *scope,
+                                     JSValueConst reason);
+typedef void JSExecutionScopeJobHook(JSRuntime *rt, JSContext *ctx,
+                                     JSExecutionScope *scope, JSValue *result,
+                                     void *opaque);
+JS_EXTERN void JS_SetExecutionScopeJobHook(JSRuntime *rt,
+                                          JSExecutionScopeJobHook *hook,
+                                          void *opaque);
+
 /* is_handled = true means that the rejection is handled */
 typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            JSValueConst reason,
@@ -1521,6 +1547,9 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+JS_EXTERN int JS_ObservePromise(JSContext *ctx, JSValueConst promise,
+                                JSValueConst on_fulfilled,
+                                JSValueConst on_rejected);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */
 typedef struct JSSABTab {
