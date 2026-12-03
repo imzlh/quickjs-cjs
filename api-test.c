@@ -564,6 +564,129 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+static JSModuleDef *module_host_loader(JSContext *ctx, const char *name,
+                                       void *opaque)
+{
+    static const char source[] = "export const delta = 3;";
+    int *load_count = opaque;
+    JSValue compiled;
+    JSModuleDef *module_def;
+
+    assert(!strcmp(name, "host-dependency"));
+    (*load_count)++;
+    compiled = JS_Eval(ctx, source, strlen(source), name,
+                       JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(compiled));
+    module_def = JS_VALUE_GET_PTR(compiled);
+    JS_FreeValue(ctx, compiled);
+    return module_def;
+}
+
+static void module_deferred_host_bindings(void)
+{
+    static const char source[] =
+        "import { delta } from 'host-dependency';"
+        "const module = 17;"
+        "export { module, require };"
+        "export const result = eval('require') + delta;"
+        "export const read = () => () => eval('require');"
+        "export const bump = () => ++require;"
+        "export const shadow = require => eval('require');";
+    static const char plain_source[] =
+        "import { delta } from 'host-dependency'; export { delta };";
+    const char *host_names[] = { "require", "module" };
+    JSRuntime *runtime = new_runtime();
+    JSContext *context = JS_NewContext(runtime);
+    JSValue compiled, restored, promise, namespace, value, callback, nested;
+    uint8_t *bytecode;
+    size_t bytecode_length;
+    int load_count = 0;
+
+    JS_SetModuleLoaderFunc(runtime, NULL, module_host_loader, &load_count);
+    compiled = JS_EvalModuleDeferred(context, source, strlen(source),
+                                      "host-module", host_names, countof(host_names));
+    assert(JS_IsModule(compiled));
+    assert(load_count == 0);
+    assert(JS_SetModuleHostBinding(context, compiled, "require",
+                                   JS_NewInt32(context, 9)) == 0);
+    assert(JS_SetModuleHostBinding(context, compiled, "module",
+                                   JS_NewInt32(context, 99)) == 0);
+    bytecode = JS_WriteObject(context, &bytecode_length, compiled,
+                              JS_WRITE_OBJ_BYTECODE);
+    assert(bytecode);
+    JS_FreeValue(context, compiled);
+    JS_FreeContext(context);
+
+    context = JS_NewContext(runtime);
+    restored = JS_ReadObject(context, bytecode, bytecode_length,
+                              JS_READ_OBJ_BYTECODE | JS_READ_OBJ_DEFERRED_MODULE);
+    js_free_rt(runtime, bytecode);
+    assert(JS_IsModule(restored));
+    assert(load_count == 0);
+    assert(JS_SetModuleHostBinding(context, restored, "require",
+                                   JS_NewInt32(context, 41)) == 0);
+    assert(JS_SetModuleHostBinding(context, restored, "module",
+                                   JS_NewInt32(context, 99)) == 0);
+    assert(JS_ResolveModule(context, restored) == 0);
+    assert(load_count == 1);
+    assert(JS_SetModuleHostBinding(context, restored, "require",
+                                   JS_NewInt32(context, 0)) == -1);
+    JS_FreeValue(context, JS_GetException(context));
+    promise = JS_EvalFunction(context, JS_DupValue(context, restored));
+    assert(JS_PromiseState(context, promise) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(context, promise);
+    namespace = JS_GetModuleNamespace(context, JS_VALUE_GET_PTR(restored));
+    assert(!JS_IsException(namespace));
+    value = JS_GetPropertyStr(context, namespace, "result");
+    assert(JS_VALUE_GET_INT(value) == 44);
+    JS_FreeValue(context, value);
+    value = JS_GetPropertyStr(context, namespace, "module");
+    assert(JS_VALUE_GET_INT(value) == 17);
+    JS_FreeValue(context, value);
+    callback = JS_GetPropertyStr(context, namespace, "read");
+    nested = JS_Call(context, callback, JS_UNDEFINED, 0, NULL);
+    value = JS_Call(context, nested, JS_UNDEFINED, 0, NULL);
+    assert(JS_VALUE_GET_INT(value) == 41);
+    JS_FreeValue(context, value);
+    JS_FreeValue(context, nested);
+    JS_FreeValue(context, callback);
+    callback = JS_GetPropertyStr(context, namespace, "bump");
+    value = JS_Call(context, callback, JS_UNDEFINED, 0, NULL);
+    assert(JS_VALUE_GET_INT(value) == 42);
+    JS_FreeValue(context, value);
+    JS_FreeValue(context, callback);
+    value = JS_GetPropertyStr(context, namespace, "require");
+    assert(JS_VALUE_GET_INT(value) == 42);
+    JS_FreeValue(context, value);
+    callback = JS_GetPropertyStr(context, namespace, "shadow");
+    JSValue argument = JS_NewInt32(context, 7);
+    value = JS_Call(context, callback, JS_UNDEFINED, 1, &argument);
+    assert(JS_VALUE_GET_INT(value) == 7);
+    JS_FreeValue(context, value);
+    JS_FreeValue(context, callback);
+    JS_FreeValue(context, argument);
+    JS_FreeValue(context, namespace);
+    JS_FreeValue(context, restored);
+    JS_FreeContext(context);
+
+    context = JS_NewContext(runtime);
+    compiled = JS_EvalModuleDeferred(context, plain_source, strlen(plain_source),
+                                      "plain-module", NULL, 0);
+    assert(JS_IsModule(compiled));
+    bytecode = JS_WriteObject(context, &bytecode_length, compiled,
+                              JS_WRITE_OBJ_BYTECODE);
+    assert(bytecode);
+    restored = JS_ReadObject(context, bytecode, bytecode_length,
+                              JS_READ_OBJ_BYTECODE | JS_READ_OBJ_DEFERRED_MODULE);
+    js_free_rt(runtime, bytecode);
+    assert(JS_IsModule(restored));
+    assert(load_count == 1);
+    JS_FreeValue(context, restored);
+    JS_FreeValue(context, compiled);
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+}
+
 struct resolve_retry_state {
     int root_calls;
     int leaf_calls;
@@ -3766,6 +3889,7 @@ int main(void)
     jobs_of_released_context();
     is_array();
     module_serde();
+    module_deferred_host_bindings();
     module_resolve_retry();
     module_parse_failure_cleanup();
     module_create_retry_from_cycle_peer();

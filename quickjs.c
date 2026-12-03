@@ -436,9 +436,11 @@ struct JSRuntime {
     struct list_head job_list; /* list of JSJobEntry.link */
 
     bool module_normalize_has_attr;
+    bool module_normalize_has_operation;
     union {
         JSModuleNormalizeFunc *module_normalize_func;
         JSModuleNormalizeFunc2 *module_normalize_func2;
+        JSModuleNormalizeFunc3 *module_normalize_func3;
     } normalize_u;
     bool module_loader_has_attr;
     union {
@@ -653,6 +655,7 @@ struct JSContext {
     int interrupt_counter;
 
     struct list_head loaded_modules; /* list of JSModuleDef.link */
+    struct list_head module_transactions;
     uint64_t module_resolve_epoch_next;
     uint64_t module_resolve_active_epoch;
     int module_resolve_depth;
@@ -825,7 +828,7 @@ typedef struct JSClosureVar {
     uint8_t is_lexical : 1; /* lexical variable */
     uint8_t is_const : 1; /* const variable (is_lexical = 1 if is_const = 1) */
     uint8_t var_kind : 4; /* see JSVarKindEnum */
-    /* 7 bits available */
+    uint8_t is_host : 1;
     uint16_t var_idx; /* JS_CLOSURE_LOCAL/JS_CLOSURE_ARG: index to a normal variable of the
                     parent function. otherwise: index to a closure
                     variable of the parent function */
@@ -1231,6 +1234,14 @@ typedef struct JSStarExportEntry {
     int req_module_idx; /* in req_module_entries */
 } JSStarExportEntry;
 
+typedef struct JSModuleHostBinding {
+    JSAtom name;
+    JSValue value;
+    JSVarRef *var_ref;
+    int var_idx;
+    bool shadowed;
+} JSModuleHostBinding;
+
 typedef struct JSImportEntry {
     int var_idx; /* closure variable index */
     JSAtom import_name;
@@ -1246,6 +1257,25 @@ typedef enum {
     JS_MODULE_STATUS_EVALUATED,
 } JSModuleStatus;
 
+typedef enum {
+    JS_MODULE_TRANSACTION_OPEN,
+    JS_MODULE_TRANSACTION_COMMITTING,
+    JS_MODULE_TRANSACTION_ABORTING,
+    JS_MODULE_TRANSACTION_COMMITTED,
+    JS_MODULE_TRANSACTION_ROLLED_BACK,
+} JSModuleTransactionStatus;
+
+struct JSModuleTransaction {
+    JSContext *owner_ctx;
+    JSRuntime *owner_rt;
+    struct list_head link;
+    struct list_head modules;
+    unsigned ref_count;
+    unsigned busy_depth;
+    bool release_pending;
+    JSModuleTransactionStatus status;
+};
+
 struct JSModuleDef {
     /* The creating context owns the initial ref and releases the module's
        contents at teardown.  External JS_TAG_MODULE handles may keep the
@@ -1254,6 +1284,7 @@ struct JSModuleDef {
     JSRuntime *owner_rt;
     JSAtom module_name;
     struct list_head link;
+    JSModuleTransaction *staging_transaction;
 
     JSReqModuleEntry *req_module_entries;
     int req_module_entries_count;
@@ -1262,6 +1293,10 @@ struct JSModuleDef {
     JSExportEntry *export_entries;
     int export_entries_count;
     int export_entries_size;
+
+    JSAtom *hidden_namespace_exports;
+    int hidden_namespace_exports_count;
+    int hidden_namespace_exports_size;
 
     JSStarExportEntry *star_export_entries;
     int star_export_entries_count;
@@ -1277,12 +1312,14 @@ struct JSModuleDef {
     JSValue attributes;
 
     JSValue module_ns;
+    JSValue module_result;
     /* Ordinary GC token used by async callbacks to find this context-owned
        module without retaining a raw JS_TAG_MODULE pointer. */
     JSValue callback_token;
     JSValue func_obj; /* only used for JS modules */
     JSModuleInitFunc *init_func; /* only used for C modules */
     bool has_tla; /* true if func_obj contains await */
+    bool result_initialized;
     bool resolving;
     bool resolved;
     uint64_t resolve_epoch;
@@ -1290,6 +1327,13 @@ struct JSModuleDef {
     bool func_creating;
     struct JSModuleCreateState *func_create_state;
     bool mutable_namespace;
+    bool open_exports;
+    bool deferred;
+    bool graph_async;
+    JSModuleHostBinding *host_bindings;
+    int host_bindings_count;
+    int host_bindings_size;
+    bool host_bindings_sealed;
     JSModuleStatus status : 8;
     /* temp use during js_module_link() & js_module_evaluate() */
     int dfs_index, dfs_ancestor_index;
@@ -1309,6 +1353,7 @@ struct JSModuleDef {
     bool eval_has_exception;
     JSValue eval_exception;
     JSValue meta_obj; /* for import.meta */
+    bool import_meta_initialized;
     JSValue private_value; /* private value for C modules */
 };
 
@@ -1714,6 +1759,10 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                const char *filename, int line, int flags, int scope_idx);
 static const char *JS_AtomGetStr(JSContext *ctx, char *buf, int buf_size, JSAtom atom);
 static void js_free_module_def(JSContext *ctx, JSModuleDef *m);
+static void js_expire_module_transactions(JSContext *ctx);
+static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m);
+static int js_create_module_function(JSContext *ctx, JSModuleDef *m);
+static int js_link_module(JSContext *ctx, JSModuleDef *m);
 static int js_module_attributes_equal(JSContext *ctx, JSValueConst attr1,
                                       JSValueConst attr2);
 static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
@@ -1722,6 +1771,7 @@ static JSValue js_import_meta(JSContext *ctx);
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options);
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
+static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical);
 static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
 static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro);
 static JSValue js_new_promise_capability(JSContext *ctx,
@@ -3160,6 +3210,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
+    init_list_head(&ctx->module_transactions);
     // TODO(bnoordhuis) use getrandom() etc.
     ctx->random_state = js__gettimeofday_us();
     // the state must be non zero
@@ -3557,6 +3608,7 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
 static void js_free_modules(JSContext *ctx)
 {
     struct list_head *el, *el1;
+    js_expire_module_transactions(ctx);
     /* Teardown discards the whole graph.  A module that failed to resolve is
        kept as a cached tombstone (see JS_EvalInternal) rather than unlinked
        from its requesters, so freeing it together with the rest cannot leave
@@ -3585,6 +3637,16 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     list_for_each(el, &ctx->loaded_modules) {
         JSModuleDef *m = list_entry(el, JSModuleDef, link);
         js_mark_module_def(rt, m, mark_func);
+    }
+    list_for_each(el, &ctx->module_transactions) {
+        JSModuleTransaction *transaction =
+            list_entry(el, JSModuleTransaction, link);
+        struct list_head *module_link;
+        list_for_each(module_link, &transaction->modules) {
+            JSModuleDef *module_def =
+                list_entry(module_link, JSModuleDef, link);
+            js_mark_module_def(rt, module_def, mark_func);
+        }
     }
 
     JS_MarkValue(rt, ctx->global_obj, mark_func);
@@ -8306,6 +8368,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                 s->memory_used_count += 1;
                 s->memory_used_size += m->star_export_entries_count * sizeof(*m->star_export_entries);
             }
+            if (m->hidden_namespace_exports) {
+                s->memory_used_count += 1;
+                s->memory_used_size += m->hidden_namespace_exports_count * sizeof(*m->hidden_namespace_exports);
+            }
             if (m->import_entries) {
                 s->memory_used_count += 1;
                 s->memory_used_size += m->import_entries_count * sizeof(*m->import_entries);
@@ -10390,6 +10456,42 @@ static int num_keys_cmp(const void *p1, const void *p2, void *opaque)
         return 1;
 }
 
+static int js_atom_string_compare(JSContext *ctx, JSAtom atom1, JSAtom atom2)
+{
+    JSString *str1 = NULL, *str2 = NULL;
+    char buf1[11], buf2[11];
+    uint32_t len1, len2, index;
+
+    if (!__JS_AtomIsTaggedInt(atom1) && !__JS_AtomIsTaggedInt(atom2))
+        return js_string_compare(ctx->rt->atom_array[atom1],
+                                  ctx->rt->atom_array[atom2]);
+    if (__JS_AtomIsTaggedInt(atom1)) {
+        len1 = u32toa(buf1, __JS_AtomToUInt32(atom1));
+    } else {
+        str1 = ctx->rt->atom_array[atom1];
+        len1 = str1->len;
+    }
+    if (__JS_AtomIsTaggedInt(atom2)) {
+        len2 = u32toa(buf2, __JS_AtomToUInt32(atom2));
+    } else {
+        str2 = ctx->rt->atom_array[atom2];
+        len2 = str2->len;
+    }
+    for (index = 0; index < min_int(len1, len2); index++) {
+        int ch1 = str1 ? string_get(str1, index) : buf1[index];
+        int ch2 = str2 ? string_get(str2, index) : buf2[index];
+        if (ch1 != ch2)
+            return ch1 - ch2;
+    }
+    return compare_u32(len1, len2);
+}
+
+static int module_ns_keys_cmp(const void *p1, const void *p2, void *opaque)
+{
+    const JSPropertyEnum *key1 = p1, *key2 = p2;
+    return js_atom_string_compare(opaque, key1->atom, key2->atom);
+}
+
 static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
 {
     uint32_t i;
@@ -10616,7 +10718,10 @@ static int __exception JS_GetOwnPropertyNamesInternalLimited(JSContext *ctx,
     assert(str_index == num_keys_count + str_keys_count);
     assert(sym_index == atom_count);
 
-    if (num_keys_count != 0 && !num_sorted) {
+    if (p->class_id == JS_CLASS_MODULE_NS) {
+        rqsort(tab_atom, num_keys_count + str_keys_count,
+               sizeof(tab_atom[0]), module_ns_keys_cmp, ctx);
+    } else if (num_keys_count != 0 && !num_sorted) {
         rqsort(tab_atom, num_keys_count, sizeof(tab_atom[0]), num_keys_cmp,
                ctx);
     }
@@ -31519,7 +31624,8 @@ fail:
 #endif // QJS_DISABLE_PARSER
 
 /* 'name' is freed */
-static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name)
+static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name,
+                                     JSModuleTransaction *transaction)
 {
     JSModuleDef *m;
     m = js_mallocz(ctx, sizeof(*m));
@@ -31531,7 +31637,9 @@ static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name)
     m->owner_ctx = ctx;
     m->owner_rt = ctx->rt;
     m->module_name = name;
+    m->staging_transaction = transaction;
     m->module_ns = JS_UNDEFINED;
+    m->module_result = JS_UNDEFINED;
     m->callback_token = JS_UNDEFINED;
     m->func_obj = JS_UNDEFINED;
     m->eval_exception = JS_UNDEFINED;
@@ -31541,9 +31649,74 @@ static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name)
     m->resolving_funcs[1] = JS_UNDEFINED;
     m->private_value = JS_UNDEFINED;
     m->attributes = JS_UNDEFINED;
-    list_add_tail(&m->link, &ctx->loaded_modules);
+    list_add_tail(&m->link, transaction ? &transaction->modules
+                                       : &ctx->loaded_modules);
     return m;
 }
+
+static int js_module_host_binding_find(const JSModuleDef *module_def, JSAtom name)
+{
+    int binding_index;
+    for (binding_index = 0; binding_index < module_def->host_bindings_count;
+         binding_index++) {
+        if (module_def->host_bindings[binding_index].name == name)
+            return binding_index;
+    }
+    return -1;
+}
+
+static void js_module_host_bindings_free(JSContext *ctx, JSModuleDef *module_def)
+{
+    int binding_index;
+    for (binding_index = 0; binding_index < module_def->host_bindings_count;
+         binding_index++) {
+        JSModuleHostBinding *hb = &module_def->host_bindings[binding_index];
+        JS_FreeAtom(ctx, hb->name);
+        JS_FreeValue(ctx, hb->value);
+        free_var_ref(ctx->rt, hb->var_ref);
+    }
+    js_free(ctx, module_def->host_bindings);
+    module_def->host_bindings = NULL;
+    module_def->host_bindings_count = 0;
+    module_def->host_bindings_size = 0;
+}
+
+#ifndef QJS_DISABLE_PARSER
+
+static int js_module_add_host_binding(JSContext *ctx, JSModuleDef *module_def,
+                                      const char *name)
+{
+    JSAtom atom;
+    JSModuleHostBinding *hb;
+    if (!name || !*name) {
+        JS_ThrowTypeError(ctx, "invalid module host binding name");
+        return -1;
+    }
+    atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL)
+        return -1;
+    if (js_module_host_binding_find(module_def, atom) >= 0) {
+        JS_FreeAtom(ctx, atom);
+        JS_ThrowSyntaxError(ctx, "duplicate module host binding");
+        return -1;
+    }
+    if (js_resize_array(ctx, (void **)&module_def->host_bindings,
+                        sizeof(module_def->host_bindings[0]),
+                        &module_def->host_bindings_size,
+                        module_def->host_bindings_count + 1)) {
+        JS_FreeAtom(ctx, atom);
+        return -1;
+    }
+    hb = &module_def->host_bindings[module_def->host_bindings_count++];
+    hb->name = atom;
+    hb->value = JS_UNINITIALIZED;
+    hb->var_ref = NULL;
+    hb->var_idx = -1;
+    hb->shadowed = false;
+    return 0;
+}
+
+#endif
 
 static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
                                JS_MarkFunc *mark_func)
@@ -31564,6 +31737,7 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
     }
 
     JS_MarkValue(rt, m->module_ns, mark_func);
+    JS_MarkValue(rt, m->module_result, mark_func);
     JS_MarkValue(rt, m->callback_token, mark_func);
     JS_MarkValue(rt, m->func_obj, mark_func);
     JS_MarkValue(rt, m->eval_exception, mark_func);
@@ -31573,6 +31747,13 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
     JS_MarkValue(rt, m->resolving_funcs[1], mark_func);
     JS_MarkValue(rt, m->private_value, mark_func);
     JS_MarkValue(rt, m->attributes, mark_func);
+    for (i = 0; i < m->host_bindings_count; i++) {
+        JSModuleHostBinding *hb = &m->host_bindings[i];
+        JS_MarkValue(rt, hb->value, mark_func);
+        if (hb->var_ref &&
+            (hb->var_ref->is_detached || hb->var_ref->is_coro))
+            mark_func(rt, &hb->var_ref->header);
+    }
 }
 
 static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
@@ -31606,6 +31787,10 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     }
     js_free(ctx, m->export_entries);
 
+    for (i = 0; i < m->hidden_namespace_exports_count; i++)
+        JS_FreeAtom(ctx, m->hidden_namespace_exports[i]);
+    js_free(ctx, m->hidden_namespace_exports);
+
     js_free(ctx, m->star_export_entries);
 
     for(i = 0; i < m->import_entries_count; i++) {
@@ -31616,6 +31801,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     js_free(ctx, m->async_parent_modules);
 
     JS_FreeValue(ctx, m->module_ns);
+    JS_FreeValue(ctx, m->module_result);
     JS_FreeValue(ctx, m->callback_token);
     JS_FreeValue(ctx, m->func_obj);
     JS_FreeValue(ctx, m->eval_exception);
@@ -31625,6 +31811,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     JS_FreeValue(ctx, m->resolving_funcs[1]);
     JS_FreeValue(ctx, m->private_value);
     JS_FreeValue(ctx, m->attributes);
+    js_module_host_bindings_free(ctx, m);
     /* Make the expired allocation an inert shell.  JS_REF_COUNT lives in the
        allocator header, outside JSModuleDef, so clearing the definition does
        not affect outstanding handle accounting.  Only owner_rt is retained
@@ -31632,6 +31819,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     memset(m, 0, sizeof(*m));
     m->owner_rt = owner_rt;
     m->module_ns = JS_UNDEFINED;
+    m->module_result = JS_UNDEFINED;
     m->callback_token = JS_UNDEFINED;
     m->func_obj = JS_UNDEFINED;
     m->eval_exception = JS_UNDEFINED;
@@ -31727,6 +31915,64 @@ static JSExportEntry *add_export_entry2(JSContext *ctx,
     return me;
 }
 
+static bool js_module_namespace_export_hidden(const JSModuleDef *m, JSAtom name)
+{
+    int i;
+
+    for (i = 0; i < m->hidden_namespace_exports_count; i++) {
+        if (m->hidden_namespace_exports[i] == name)
+            return true;
+    }
+    return false;
+}
+
+static int js_module_ns_add_binding(JSContext *ctx, JSModuleDef *m, JSObject *p,
+                                    JSAtom name, JSVarRef *var_ref)
+{
+    JSProperty *pr;
+
+    if (js_module_namespace_export_hidden(m, name))
+        return 0;
+    if (find_own_property1(p, name))
+        return 0;
+    pr = add_property(ctx, p, name, JS_PROP_ENUMERABLE | JS_PROP_WRITABLE |
+                                  JS_PROP_VARREF);
+    if (!pr)
+        return -1;
+    JS_REF_COUNT(var_ref)++;
+    pr->u.var_ref = var_ref;
+    return 0;
+}
+
+static JSExportEntry *js_reserve_module_export(JSContext *ctx, JSModuleDef *m,
+                                               JSAtom name)
+{
+    JSExportEntry *me;
+    JSVarRef *var_ref;
+
+    var_ref = js_create_module_var(ctx, true);
+    if (!var_ref)
+        return NULL;
+    me = add_export_entry2(ctx, NULL, m, JS_ATOM_NULL, name,
+                           JS_EXPORT_TYPE_LOCAL);
+    if (!me) {
+        free_var_ref(ctx->rt, var_ref);
+        return NULL;
+    }
+    me->runtime_defined = true;
+    me->u.local.var_ref = var_ref;
+    if (!JS_IsUndefined(m->module_ns) && !m->mutable_namespace &&
+        js_module_ns_add_binding(ctx, m, JS_VALUE_GET_OBJ(m->module_ns),
+                                  name, var_ref) < 0) {
+        free_var_ref(ctx->rt, var_ref);
+        JS_FreeAtom(ctx, me->export_name);
+        JS_FreeAtom(ctx, me->local_name);
+        m->export_entries_count--;
+        return NULL;
+    }
+    return me;
+}
+
 #ifndef QJS_DISABLE_PARSER
 
 static JSExportEntry *add_export_entry(JSParseState *s, JSModuleDef *m,
@@ -31764,7 +32010,7 @@ JSModuleDef *JS_NewCModule(JSContext *ctx, const char *name_str,
     name = JS_NewAtom(ctx, name_str);
     if (name == JS_ATOM_NULL)
         return NULL;
-    m = js_new_module_def(ctx, name);
+    m = js_new_module_def(ctx, name, NULL);
     if (!m)
         return NULL;
     m->init_func = func;
@@ -31785,6 +32031,548 @@ static int js_check_module_owner(JSContext *ctx, const JSModuleDef *m)
     return 0;
 }
 
+static int js_check_module_public(JSContext *ctx, const JSModuleDef *m)
+{
+    if (js_check_module_owner(ctx, m) < 0)
+        return -1;
+    if (m->staging_transaction) {
+        JS_ThrowTypeError(ctx, "module is not published");
+        return -1;
+    }
+    return 0;
+}
+
+static void js_release_module_transaction(JSModuleTransaction *transaction)
+{
+    if (--transaction->ref_count == 0)
+        js_free_rt(transaction->owner_rt, transaction);
+}
+
+static void js_detach_module_transaction(JSModuleTransaction *transaction)
+{
+    if (!transaction->owner_ctx)
+        return;
+    transaction->owner_ctx = NULL;
+    list_del(&transaction->link);
+    js_release_module_transaction(transaction);
+}
+
+static void js_abort_module_transaction(JSContext *ctx,
+                                        JSModuleTransaction *transaction)
+{
+    struct list_head *module_link;
+
+    if (transaction->status == JS_MODULE_TRANSACTION_COMMITTED ||
+        transaction->status == JS_MODULE_TRANSACTION_ROLLED_BACK)
+        return;
+    transaction->status = JS_MODULE_TRANSACTION_ABORTING;
+    list_for_each(module_link, &transaction->modules) {
+        JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
+        int request_index;
+        module_def->host_bindings_sealed = true;
+        for (request_index = 0;
+             request_index < module_def->req_module_entries_count;
+             request_index++) {
+            module_def->req_module_entries[request_index].module = NULL;
+        }
+    }
+    while (!list_empty(&transaction->modules)) {
+        JSModuleDef *module_def =
+            list_entry(transaction->modules.next, JSModuleDef, link);
+        js_free_module_def(ctx, module_def);
+    }
+    transaction->status = JS_MODULE_TRANSACTION_ROLLED_BACK;
+}
+
+static int js_enter_module_transaction(JSContext *ctx,
+                                       JSModuleTransaction *transaction)
+{
+    if (!transaction || transaction->owner_ctx != ctx ||
+        transaction->owner_rt != ctx->rt) {
+        JS_ThrowTypeError(ctx, "module transaction belongs to another context");
+        return -1;
+    }
+    if (transaction->status != JS_MODULE_TRANSACTION_OPEN ||
+        transaction->busy_depth != 0) {
+        JS_ThrowTypeError(ctx, "module transaction is not open");
+        return -1;
+    }
+    transaction->ref_count++;
+    transaction->busy_depth = 1;
+    return 0;
+}
+
+static void js_leave_module_transaction(JSModuleTransaction *transaction)
+{
+    transaction->busy_depth = 0;
+    if (transaction->release_pending && transaction->owner_ctx) {
+        transaction->busy_depth = 1;
+        js_abort_module_transaction(transaction->owner_ctx, transaction);
+        js_detach_module_transaction(transaction);
+        transaction->busy_depth = 0;
+    }
+    js_release_module_transaction(transaction);
+}
+
+JSModuleTransaction *JS_NewModuleTransaction(JSContext *ctx)
+{
+    JSModuleTransaction *transaction = js_mallocz(ctx, sizeof(*transaction));
+    if (!transaction)
+        return NULL;
+    transaction->owner_ctx = ctx;
+    transaction->owner_rt = ctx->rt;
+    transaction->ref_count = 2;
+    init_list_head(&transaction->modules);
+    list_add_tail(&transaction->link, &ctx->module_transactions);
+    return transaction;
+}
+
+void JS_FreeModuleTransaction(JSRuntime *rt, JSModuleTransaction *transaction)
+{
+    if (!transaction || transaction->owner_rt != rt)
+        return;
+    transaction->release_pending = true;
+    if (transaction->owner_ctx && transaction->busy_depth == 0) {
+        transaction->busy_depth = 1;
+        js_abort_module_transaction(transaction->owner_ctx, transaction);
+        js_detach_module_transaction(transaction);
+        transaction->busy_depth = 0;
+    }
+    js_release_module_transaction(transaction);
+}
+
+static void js_expire_module_transactions(JSContext *ctx)
+{
+    while (!list_empty(&ctx->module_transactions)) {
+        JSModuleTransaction *transaction =
+            list_entry(ctx->module_transactions.next, JSModuleTransaction, link);
+        transaction->ref_count++;
+        transaction->busy_depth = 1;
+        js_abort_module_transaction(ctx, transaction);
+        js_detach_module_transaction(transaction);
+        transaction->busy_depth = 0;
+        js_release_module_transaction(transaction);
+    }
+}
+
+int JS_RollbackModuleTransaction(JSContext *ctx,
+                                 JSModuleTransaction *transaction)
+{
+    if (transaction && transaction->owner_rt == ctx->rt &&
+        transaction->status == JS_MODULE_TRANSACTION_ROLLED_BACK)
+        return 0;
+    if (js_enter_module_transaction(ctx, transaction) < 0)
+        return -1;
+    js_abort_module_transaction(ctx, transaction);
+    js_detach_module_transaction(transaction);
+    js_leave_module_transaction(transaction);
+    return 0;
+}
+
+static bool js_module_is_in_transaction(JSModuleTransaction *transaction,
+                                        JSModuleDef *module_def)
+{
+    struct list_head *module_link;
+    list_for_each(module_link, &transaction->modules) {
+        if (list_entry(module_link, JSModuleDef, link) == module_def)
+            return true;
+    }
+    return false;
+}
+
+static int js_module_identity_equal(JSContext *ctx, JSModuleDef *module_a,
+                                    JSModuleDef *module_b)
+{
+    if (module_a->module_name != module_b->module_name)
+        return 0;
+    return js_module_attributes_equal(ctx, module_a->attributes,
+                                      module_b->attributes);
+}
+
+static int js_validate_module_transaction(JSContext *ctx,
+                                          JSModuleTransaction *transaction)
+{
+    struct list_head *module_link, *other_link;
+
+    list_for_each(module_link, &transaction->modules) {
+        JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
+        struct list_head *loaded_link;
+        int request_index;
+
+        if (module_def->staging_transaction != transaction ||
+            module_def->status != JS_MODULE_STATUS_UNLINKED ||
+            module_def->deferred ||
+            JS_VALUE_GET_TAG(module_def->func_obj) != JS_TAG_FUNCTION_BYTECODE) {
+            JS_ThrowTypeError(ctx, "module transaction contains an invalid module");
+            return -1;
+        }
+        list_for_each(loaded_link, &ctx->loaded_modules) {
+            JSModuleDef *loaded = list_entry(loaded_link, JSModuleDef, link);
+            int identity_equal;
+            if (loaded->deferred)
+                continue;
+            identity_equal = js_module_identity_equal(ctx, loaded, module_def);
+            if (identity_equal < 0)
+                return -1;
+            if (identity_equal) {
+                JS_ThrowTypeError(ctx, "module identity is already published");
+                return -1;
+            }
+        }
+        for (other_link = module_link->next;
+             other_link != &transaction->modules;
+             other_link = other_link->next) {
+            JSModuleDef *other = list_entry(other_link, JSModuleDef, link);
+            int identity_equal = js_module_identity_equal(ctx, other,
+                                                          module_def);
+            if (identity_equal < 0)
+                return -1;
+            if (identity_equal) {
+                JS_ThrowTypeError(ctx, "module identity is duplicated in transaction");
+                return -1;
+            }
+        }
+        for (request_index = 0;
+             request_index < module_def->req_module_entries_count;
+             request_index++) {
+            JSModuleDef *target =
+                module_def->req_module_entries[request_index].module;
+            if (!target || target->owner_ctx != ctx ||
+                (target->staging_transaction == transaction
+                     ? !js_module_is_in_transaction(transaction, target)
+                     : target->staging_transaction || target->deferred ||
+                           target->status < JS_MODULE_STATUS_LINKED)) {
+                JS_ThrowTypeError(ctx,
+                                  "module transaction has an unresolved or invalid dependency");
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int js_fail_module_transaction(JSContext *ctx,
+                                      JSModuleTransaction *transaction)
+{
+    JSValue exception = JS_GetException(ctx);
+    js_abort_module_transaction(ctx, transaction);
+    js_detach_module_transaction(transaction);
+    js_leave_module_transaction(transaction);
+    JS_Throw(ctx, exception);
+    return -1;
+}
+
+int JS_CommitModuleTransaction(JSContext *ctx,
+                               JSModuleTransaction *transaction)
+{
+    struct list_head *module_link;
+
+    if (js_enter_module_transaction(ctx, transaction) < 0)
+        return -1;
+    transaction->status = JS_MODULE_TRANSACTION_COMMITTING;
+    if (js_validate_module_transaction(ctx, transaction) < 0)
+        return js_fail_module_transaction(ctx, transaction);
+
+    list_for_each(module_link, &transaction->modules) {
+        JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
+        if (js_create_module_function(ctx, module_def) < 0)
+            return js_fail_module_transaction(ctx, transaction);
+    }
+    list_for_each(module_link, &transaction->modules) {
+        JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
+        if (js_link_module(ctx, module_def) < 0)
+            return js_fail_module_transaction(ctx, transaction);
+    }
+
+    list_for_each(module_link, &transaction->modules) {
+        JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
+        struct list_head *loaded_link;
+        list_for_each(loaded_link, &ctx->loaded_modules) {
+            JSModuleDef *loaded = list_entry(loaded_link, JSModuleDef, link);
+            int identity_equal;
+            if (loaded->deferred)
+                continue;
+            identity_equal = js_module_identity_equal(ctx, loaded, module_def);
+            if (identity_equal < 0)
+                return js_fail_module_transaction(ctx, transaction);
+            if (identity_equal) {
+                JS_ThrowTypeError(ctx, "module identity became published during commit");
+                return js_fail_module_transaction(ctx, transaction);
+            }
+        }
+    }
+
+    transaction->status = JS_MODULE_TRANSACTION_COMMITTED;
+    while (!list_empty(&transaction->modules)) {
+        JSModuleDef *module_def =
+            list_entry(transaction->modules.next, JSModuleDef, link);
+        list_del(&module_def->link);
+        list_add_tail(&module_def->link, &ctx->loaded_modules);
+        module_def->staging_transaction = NULL;
+        module_def->resolved = true;
+    }
+    js_detach_module_transaction(transaction);
+    js_leave_module_transaction(transaction);
+    return 0;
+}
+
+static int js_check_module_request(JSContext *ctx, JSModuleDef *module_def,
+                                   int index)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    if (index < 0 || index >= module_def->req_module_entries_count) {
+        JS_ThrowRangeError(ctx, "module request index is out of range");
+        return -1;
+    }
+    return 0;
+}
+
+int JS_GetModuleRequestCount(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    return module_def->req_module_entries_count;
+}
+
+JSModuleStateEnum JS_GetModuleState(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (!module_def || module_def->owner_rt != ctx->rt) {
+        JS_ThrowTypeError(ctx, "module belongs to another runtime");
+        return (JSModuleStateEnum)-1;
+    }
+    if (!module_def->owner_ctx)
+        return JS_MODULE_STATE_DISPOSED;
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return (JSModuleStateEnum)-1;
+    if (module_def->eval_has_exception)
+        return JS_MODULE_STATE_FAILED;
+    return (JSModuleStateEnum)module_def->status;
+}
+
+int JS_IsModuleStaged(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    return module_def->staging_transaction != NULL;
+}
+
+int JS_IsModuleAsync(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (js_check_module_public(ctx, module_def) < 0)
+        return -1;
+    if (module_def->status < JS_MODULE_STATUS_LINKED) {
+        JS_ThrowTypeError(ctx, "module must be linked before async state is queried");
+        return -1;
+    }
+    return module_def->graph_async;
+}
+
+int JS_SetModuleResult(JSContext *ctx, JSModuleDef *module_def,
+                       JSValueConst value)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    module_def->result_initialized = true;
+    set_value(ctx, &module_def->module_result, js_dup(value));
+    return 0;
+}
+
+JSValue JS_GetModuleResult(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return JS_EXCEPTION;
+    return js_dup(module_def->module_result);
+}
+
+int JS_ModuleHasResult(JSContext *ctx, JSModuleDef *module_def)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    return module_def->result_initialized;
+}
+
+int JS_SetModuleOpenExports(JSContext *ctx, JSModuleDef *module_def,
+                            bool enabled)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    if (module_def->status != JS_MODULE_STATUS_UNLINKED ||
+        !JS_IsUndefined(module_def->module_ns)) {
+        JS_ThrowTypeError(ctx,
+                          "open exports must be configured before module linking");
+        return -1;
+    }
+    module_def->open_exports = enabled;
+    return 0;
+}
+
+int JS_HideModuleNamespaceExport(JSContext *ctx, JSModuleDef *module_def,
+                                  JSAtom name)
+{
+    if (js_check_module_owner(ctx, module_def) < 0)
+        return -1;
+    if (module_def->status != JS_MODULE_STATUS_UNLINKED ||
+        module_def->host_bindings_sealed || module_def->resolved ||
+        module_def->resolving || !JS_IsUndefined(module_def->module_ns)) {
+        JS_ThrowTypeError(ctx,
+                          "namespace exports must be hidden before module resolution");
+        return -1;
+    }
+    if (js_module_namespace_export_hidden(module_def, name))
+        return 0;
+    if (js_resize_array(ctx, (void **)&module_def->hidden_namespace_exports,
+                        sizeof(module_def->hidden_namespace_exports[0]),
+                        &module_def->hidden_namespace_exports_size,
+                        module_def->hidden_namespace_exports_count + 1))
+        return -1;
+    module_def->hidden_namespace_exports[module_def->hidden_namespace_exports_count++] =
+        JS_DupAtom(ctx, name);
+    return 0;
+}
+
+JSAtom JS_GetModuleRequestName(JSContext *ctx, JSModuleDef *module_def, int index)
+{
+    if (js_check_module_request(ctx, module_def, index) < 0)
+        return JS_ATOM_NULL;
+    return JS_DupAtom(ctx, module_def->req_module_entries[index].module_name);
+}
+
+JSValue JS_GetModuleRequestAttributes(JSContext *ctx, JSModuleDef *module_def,
+                                      int index)
+{
+    JSModuleTransaction *transaction;
+    JSValue attributes, copy;
+    JSPropertyEnum *properties = NULL;
+    uint32_t property_count = 0, property_index;
+
+    if (js_check_module_request(ctx, module_def, index) < 0)
+        return JS_EXCEPTION;
+    attributes = module_def->req_module_entries[index].attributes;
+    if (JS_IsUndefined(attributes))
+        return JS_UNDEFINED;
+    transaction = module_def->staging_transaction;
+    if (transaction && js_enter_module_transaction(ctx, transaction) < 0)
+        return JS_EXCEPTION;
+    copy = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(copy))
+        goto done;
+    if (JS_GetOwnPropertyNames(ctx, &properties, &property_count, attributes,
+                               JS_GPN_STRING_MASK) < 0)
+        goto fail;
+    for (property_index = 0; property_index < property_count; property_index++) {
+        JSAtom name = properties[property_index].atom;
+        JSValue value = JS_GetProperty(ctx, attributes, name);
+        if (JS_IsException(value))
+            goto fail;
+        if (JS_DefinePropertyValue(ctx, copy, name, value,
+                                   JS_PROP_C_W_E) < 0)
+            goto fail;
+    }
+    goto done;
+ fail:
+    JS_FreeValue(ctx, copy);
+    copy = JS_EXCEPTION;
+ done:
+    JS_FreePropertyEnum(ctx, properties, property_count);
+    if (transaction)
+        js_leave_module_transaction(transaction);
+    return copy;
+}
+
+int JS_SetModuleDependency(JSContext *ctx, JSModuleDef *module_def, int index,
+                           JSModuleDef *target)
+{
+    JSModuleTransaction *transaction;
+    if (js_check_module_request(ctx, module_def, index) < 0 ||
+        js_check_module_owner(ctx, target) < 0)
+        return -1;
+    transaction = module_def->staging_transaction;
+    if (!transaction) {
+        JS_ThrowTypeError(ctx, "dependencies require an open staged module");
+        return -1;
+    }
+    if (js_enter_module_transaction(ctx, transaction) < 0)
+        return -1;
+    if (target->staging_transaction != transaction &&
+        (target->staging_transaction ||
+         target->deferred || target->status < JS_MODULE_STATUS_LINKED)) {
+        JS_ThrowTypeError(ctx,
+                          "module dependency is not committed or belongs to another transaction");
+        goto fail;
+    }
+    if (module_def->req_module_entries[index].module &&
+        module_def->req_module_entries[index].module != target) {
+        JS_ThrowTypeError(ctx, "module dependency is already bound");
+        goto fail;
+    }
+    module_def->req_module_entries[index].module = target;
+    js_leave_module_transaction(transaction);
+    return 0;
+ fail:
+    js_leave_module_transaction(transaction);
+    return -1;
+}
+
+int JS_SetModuleHostBinding(JSContext *ctx, JSValueConst module,
+                            const char *name, JSValue val)
+{
+    JSModuleDef *module_def;
+    JSModuleHostBinding *hb;
+    JSAtom atom;
+    int index;
+    JSModuleTransaction *transaction = NULL;
+
+    if (JS_VALUE_GET_TAG(module) != JS_TAG_MODULE) {
+        JS_ThrowTypeError(ctx, "module expected");
+        goto fail;
+    }
+    module_def = JS_VALUE_GET_PTR(module);
+    if (js_check_module_owner(ctx, module_def) < 0)
+        goto fail;
+    transaction = module_def->staging_transaction;
+    if (transaction && js_enter_module_transaction(ctx, transaction) < 0) {
+        transaction = NULL;
+        goto fail;
+    }
+    if (module_def->host_bindings_sealed || module_def->resolved ||
+        module_def->resolving || module_def->func_initialized ||
+        module_def->func_creating ||
+        module_def->status != JS_MODULE_STATUS_UNLINKED) {
+        JS_ThrowTypeError(ctx, "module host bindings are sealed");
+        goto fail;
+    }
+    if (!name) {
+        JS_ThrowTypeError(ctx, "invalid module host binding name");
+        goto fail;
+    }
+    atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL)
+        goto fail;
+    index = js_module_host_binding_find(module_def, atom);
+    JS_FreeAtom(ctx, atom);
+    if (index < 0) {
+        JS_ThrowReferenceError(ctx, "module host binding does not exist");
+        goto fail;
+    }
+    hb = &module_def->host_bindings[index];
+    if (hb->shadowed) {
+        JS_FreeValue(ctx, val);
+        if (transaction)
+            js_leave_module_transaction(transaction);
+        return 0;
+    }
+    set_value(ctx, &hb->value, val);
+    if (transaction)
+        js_leave_module_transaction(transaction);
+    return 0;
+ fail:
+    JS_FreeValue(ctx, val);
+    if (transaction)
+        js_leave_module_transaction(transaction);
+    return -1;
+}
+
 /* `name_str` may be pure ASCII or UTF-8 encoded */
 JSModuleDef *JS_NewCModule2(JSContext *ctx, const char *name_str)
 {
@@ -31793,7 +32581,7 @@ JSModuleDef *JS_NewCModule2(JSContext *ctx, const char *name_str)
     name = JS_NewAtom(ctx, name_str);
     if (name == JS_ATOM_NULL)
         return NULL;
-    m = js_new_module_def(ctx, name);
+    m = js_new_module_def(ctx, name, NULL);
     if (!m)
         return NULL;
     m->init_func = js_dynamic_module_init;
@@ -31814,7 +32602,7 @@ int JS_AddModuleExport(JSContext *ctx, JSModuleDef *m, const char *export_name)
 {
     JSExportEntry *me;
     JSAtom name;
-    if (js_check_module_owner(ctx, m) < 0)
+    if (js_check_module_public(ctx, m) < 0)
         return -1;
     name = JS_NewAtom(ctx, export_name);
     if (name == JS_ATOM_NULL)
@@ -31834,7 +32622,7 @@ int JS_SetModuleExport(JSContext *ctx, JSModuleDef *m, const char *export_name,
 {
     JSExportEntry *me;
     JSAtom name;
-    if (js_check_module_owner(ctx, m) < 0)
+    if (js_check_module_public(ctx, m) < 0)
         goto fail;
     name = JS_NewAtom(ctx, export_name);
     if (name == JS_ATOM_NULL)
@@ -31855,6 +32643,7 @@ void JS_SetModuleLoaderFunc(JSRuntime *rt,
                             JSModuleLoaderFunc *module_loader, void *opaque)
 {
     rt->module_normalize_has_attr = false;
+    rt->module_normalize_has_operation = false;
     rt->normalize_u.module_normalize_func = module_normalize;
     rt->module_loader_has_attr = false;
     rt->u.module_loader_func = module_loader;
@@ -31869,6 +32658,7 @@ void JS_SetModuleLoaderFunc2(JSRuntime *rt,
                              void *opaque)
 {
     rt->module_normalize_has_attr = false;
+    rt->module_normalize_has_operation = false;
     rt->normalize_u.module_normalize_func = module_normalize;
     rt->module_loader_has_attr = true;
     rt->u.module_loader_func2 = module_loader;
@@ -31886,13 +32676,22 @@ void JS_SetDynamicImportFunc(JSRuntime *rt, JSDynamicImportFunc *func,
 void JS_SetModuleNormalizeFunc2(JSRuntime *rt,
                                 JSModuleNormalizeFunc2 *module_normalize)
 {
+    rt->module_normalize_has_operation = false;
     rt->module_normalize_has_attr = true;
     rt->normalize_u.module_normalize_func2 = module_normalize;
 }
 
+void JS_SetModuleNormalizeFunc3(JSRuntime *rt,
+                                JSModuleNormalizeFunc3 *module_normalize)
+{
+    rt->module_normalize_has_attr = false;
+    rt->module_normalize_has_operation = true;
+    rt->normalize_u.module_normalize_func3 = module_normalize;
+}
+
 int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val)
 {
-    if (js_check_module_owner(ctx, m) < 0) {
+    if (js_check_module_public(ctx, m) < 0) {
         JS_FreeValue(ctx, val);
         return -1;
     }
@@ -31902,7 +32701,7 @@ int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val)
 
 JSValue JS_GetModulePrivateValue(JSContext *ctx, JSModuleDef *m)
 {
-    if (js_check_module_owner(ctx, m) < 0)
+    if (js_check_module_public(ctx, m) < 0)
         return JS_EXCEPTION;
     return js_dup(m->private_value);
 }
@@ -32046,6 +32845,8 @@ static JSModuleDef *js_find_loaded_module(JSContext *ctx, JSAtom name,
     /* first look at the loaded modules */
     list_for_each(el, &ctx->loaded_modules) {
         m = list_entry(el, JSModuleDef, link);
+        if (m->deferred)
+            continue;
         if (m->module_name == name) {
             eq = js_module_attributes_equal(ctx, m->attributes, attributes);
             if (eq < 0)
@@ -32064,6 +32865,8 @@ static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name)
 
     list_for_each(el, &ctx->loaded_modules) {
         m = list_entry(el, JSModuleDef, link);
+        if (m->deferred)
+            continue;
         if (m->module_name == name)
             return m;
     }
@@ -32075,15 +32878,22 @@ static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name)
 static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
                                                     const char *base_cname,
                                                     const char *cname1,
-                                                    JSValueConst attributes)
+                                                    JSValueConst attributes,
+                                                    int operation)
 {
     JSRuntime *rt = ctx->rt;
     JSModuleDef *m;
     char *cname;
     JSAtom module_name;
 
-    if (!rt->normalize_u.module_normalize_func && !rt->normalize_u.module_normalize_func2) {
+    if (!rt->normalize_u.module_normalize_func &&
+        !rt->normalize_u.module_normalize_func2 &&
+        !rt->normalize_u.module_normalize_func3) {
         cname = js_default_module_normalize_name(ctx, base_cname, cname1);
+    } else if (rt->module_normalize_has_operation) {
+        cname = rt->normalize_u.module_normalize_func3(ctx, base_cname, cname1,
+                                                       attributes, operation,
+                                                       rt->module_loader_opaque);
     } else if (rt->module_normalize_has_attr) {
         cname = rt->normalize_u.module_normalize_func2(ctx, base_cname, cname1,
                                                        attributes,
@@ -32131,9 +32941,10 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     } else {
         m = rt->u.module_loader_func(ctx, cname, rt->module_loader_opaque);
     }
-    if (m && m->owner_ctx != ctx) {
-        JS_ThrowTypeError(ctx,
-                          "module loader returned a module from another context");
+    if (m && (m->owner_ctx != ctx || m->staging_transaction)) {
+        JS_ThrowTypeError(ctx, m->owner_ctx != ctx
+                              ? "module loader returned a module from another context"
+                              : "module loader returned an unpublished module");
         m = NULL;
     }
     /* remember the attributes the module was requested with so that
@@ -32148,7 +32959,8 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
 static JSModuleDef *js_host_resolve_imported_module_atom(JSContext *ctx,
                                                          JSAtom base_module_name,
                                                          JSAtom module_name1,
-                                                         JSValueConst attributes)
+                                                         JSValueConst attributes,
+                                                         int operation)
 {
     const char *base_cname, *cname;
     JSModuleDef *m;
@@ -32161,48 +32973,11 @@ static JSModuleDef *js_host_resolve_imported_module_atom(JSContext *ctx,
         JS_FreeCString(ctx, base_cname);
         return NULL;
     }
-    m = js_host_resolve_imported_module(ctx, base_cname, cname, attributes);
+    m = js_host_resolve_imported_module(ctx, base_cname, cname, attributes,
+                                        operation);
     JS_FreeCString(ctx, base_cname);
     JS_FreeCString(ctx, cname);
     return m;
-}
-
-typedef struct JSResolveEntry {
-    JSModuleDef *module;
-    JSAtom name;
-} JSResolveEntry;
-
-typedef struct JSResolveState {
-    JSResolveEntry *array;
-    int size;
-    int count;
-} JSResolveState;
-
-static int find_resolve_entry(JSResolveState *s,
-                              JSModuleDef *m, JSAtom name)
-{
-    int i;
-    for(i = 0; i < s->count; i++) {
-        JSResolveEntry *re = &s->array[i];
-        if (re->module == m && re->name == name)
-            return i;
-    }
-    return -1;
-}
-
-static int add_resolve_entry(JSContext *ctx, JSResolveState *s,
-                             JSModuleDef *m, JSAtom name)
-{
-    JSResolveEntry *re;
-
-    if (js_resize_array(ctx, (void **)&s->array,
-                        sizeof(JSResolveEntry),
-                        &s->size, s->count + 1))
-        return -1;
-    re = &s->array[s->count++];
-    re->module = m;
-    re->name = JS_DupAtom(ctx, name);
-    return 0;
 }
 
 typedef enum JSResolveResultEnum {
@@ -32213,161 +32988,500 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
-static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
-                                              JSModuleDef **pmodule,
-                                              JSExportEntry **pme,
-                                              JSModuleDef *m,
-                                              JSAtom export_name,
-                                              JSResolveState *s)
-{
-    JSExportEntry *me;
+typedef enum JSResolveOriginType {
+    JS_RESOLVE_ORIGIN_LOCAL,
+    JS_RESOLVE_ORIGIN_NAMESPACE,
+    JS_RESOLVE_ORIGIN_RUNTIME,
+} JSResolveOriginType;
 
-    *pmodule = NULL;
-    *pme = NULL;
-    if (find_resolve_entry(s, m, export_name) >= 0)
-        return JS_RESOLVE_RES_CIRCULAR;
-    if (add_resolve_entry(ctx, s, m, export_name) < 0)
-        return JS_RESOLVE_RES_EXCEPTION;
-    me = find_export_entry(ctx, m, export_name);
+typedef struct JSResolveOrigin {
+    JSResolveOriginType type;
+    JSModuleDef *module;
+    JSExportEntry *entry;
+    JSAtom name;
+    int var_idx;
+} JSResolveOrigin;
+
+typedef struct JSResolvedExport {
+    JSModuleDef *module;
+    JSExportEntry *entry;
+    JSModuleDef *namespace_module;
+    JSAtom name;
+    bool is_namespace;
+    bool is_runtime_candidate;
+} JSResolvedExport;
+
+typedef struct JSResolveGraphEdge {
+    int target;
+    int next;
+} JSResolveGraphEdge;
+
+typedef struct JSResolveGraphNode {
+    JSModuleDef *module;
+    JSAtom name;
+    int first_edge;
+    int component;
+    int next_member;
+    int tarjan_index;
+    int lowlink;
+    bool include_runtime;
+    bool on_stack;
+    bool has_terminal;
+    bool has_candidate;
+    bool alias_edge;
+    JSResolveOrigin terminal;
+    JSResolveOrigin candidate;
+} JSResolveGraphNode;
+
+typedef struct JSResolveComponent {
+    bool has_origin;
+    bool ambiguous;
+    bool has_fallback;
+    bool fallback_ambiguous;
+    JSResolveOrigin origin;
+    JSResolveOrigin fallback;
+} JSResolveComponent;
+
+typedef struct JSResolveGraph {
+    JSResolveGraphNode *nodes;
+    int nodes_count;
+    int nodes_size;
+    uint32_t *node_map;
+    int node_map_size;
+    JSResolveGraphEdge *edges;
+    int edges_count;
+    int edges_size;
+    int *stack;
+    int stack_count;
+    int stack_size;
+    int tarjan_next_index;
+    int *component_heads;
+    int component_count;
+} JSResolveGraph;
+
+static uintptr_t js_resolve_node_hash(JSModuleDef *m, JSAtom name,
+                                      bool include_runtime)
+{
+    uintptr_t hash = ((uintptr_t)m >> 3) ^ ((uintptr_t)name * 0x9e3779b9U);
+    hash ^= hash >> 17;
+    hash *= (uintptr_t)0xed5ad4bbU;
+    hash ^= hash >> 11;
+    return (hash << 1) | include_runtime;
+}
+
+static int js_resolve_graph_rehash(JSContext *ctx, JSResolveGraph *graph,
+                                   int size)
+{
+    uint32_t *map;
+    int i;
+
+    map = js_mallocz(ctx, sizeof(map[0]) * size);
+    if (!map)
+        return -1;
+    for(i = 0; i < graph->nodes_count; i++) {
+        JSResolveGraphNode *node = &graph->nodes[i];
+        uintptr_t hash = js_resolve_node_hash(node->module, node->name,
+                                              node->include_runtime);
+        int index = hash & (size - 1);
+        while (map[index])
+            index = (index + 1) & (size - 1);
+        map[index] = i + 1;
+    }
+    js_free(ctx, graph->node_map);
+    graph->node_map = map;
+    graph->node_map_size = size;
+    return 0;
+}
+
+static int js_resolve_graph_get_node(JSContext *ctx, JSResolveGraph *graph,
+                                     JSModuleDef *m, JSAtom name,
+                                     bool include_runtime, int *pindex)
+{
+    JSResolveGraphNode *node;
+    uintptr_t hash;
+    int index;
+
+    if (graph->node_map_size == 0 ||
+        (graph->nodes_count + 1) * 10 >= graph->node_map_size * 7) {
+        int new_size = graph->node_map_size ? graph->node_map_size * 2 : 16;
+        if (js_resolve_graph_rehash(ctx, graph, new_size) < 0)
+            return -1;
+    }
+    hash = js_resolve_node_hash(m, name, include_runtime);
+    index = hash & (graph->node_map_size - 1);
+    while (graph->node_map[index]) {
+        int found = graph->node_map[index] - 1;
+        node = &graph->nodes[found];
+        if (node->module == m && node->name == name &&
+            node->include_runtime == include_runtime) {
+            *pindex = found;
+            return 0;
+        }
+        index = (index + 1) & (graph->node_map_size - 1);
+    }
+    if (js_resize_array(ctx, (void **)&graph->nodes,
+                        sizeof(graph->nodes[0]), &graph->nodes_size,
+                        graph->nodes_count + 1))
+        return -1;
+    *pindex = graph->nodes_count++;
+    node = &graph->nodes[*pindex];
+    memset(node, 0, sizeof(*node));
+    node->module = m;
+    node->name = JS_DupAtom(ctx, name);
+    node->include_runtime = include_runtime;
+    node->first_edge = -1;
+    node->component = -1;
+    node->tarjan_index = -1;
+    graph->node_map[index] = *pindex + 1;
+    return 0;
+}
+
+static int js_resolve_graph_add_edge(JSContext *ctx, JSResolveGraph *graph,
+                                     int from, int to)
+{
+    JSResolveGraphEdge *edge;
+
+    if (js_resize_array(ctx, (void **)&graph->edges,
+                        sizeof(graph->edges[0]), &graph->edges_size,
+                        graph->edges_count + 1))
+        return -1;
+    edge = &graph->edges[graph->edges_count];
+    edge->target = to;
+    edge->next = graph->nodes[from].first_edge;
+    graph->nodes[from].first_edge = graph->edges_count++;
+    return 0;
+}
+
+static int js_resolve_graph_add_target(JSContext *ctx, JSResolveGraph *graph,
+                                       int from, JSModuleDef *m, JSAtom name,
+                                       bool include_runtime)
+{
+    int target;
+    if (!m) {
+        JS_ThrowInternalError(ctx, "module dependency was not resolved");
+        return -1;
+    }
+    if (js_resolve_graph_get_node(ctx, graph, m, name, include_runtime,
+                                  &target) < 0)
+        return -1;
+    return js_resolve_graph_add_edge(ctx, graph, from, target);
+}
+
+static int js_resolve_graph_expand_node(JSContext *ctx, JSResolveGraph *graph,
+                                        int index)
+{
+    JSResolveGraphNode *node = &graph->nodes[index];
+    JSModuleDef *m = node->module;
+    JSAtom name = node->name;
+    bool include_runtime = node->include_runtime;
+    JSExportEntry *me = find_export_entry(ctx, m, name);
+    bool has_runtime_entry = me && me->runtime_defined && !m->init_func;
+
+    if (has_runtime_entry)
+        me = NULL;
     if (me) {
-        if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
-            /* local export */
-            *pmodule = m;
-            *pme = me;
-            return JS_RESOLVE_RES_FOUND;
-        } else {
-            /* indirect export */
-            JSModuleDef *m1;
-            m1 = m->req_module_entries[me->u.req_module_idx].module;
+        if (me->export_type == JS_EXPORT_TYPE_INDIRECT) {
+            JSModuleDef *target =
+                m->req_module_entries[me->u.req_module_idx].module;
             if (me->local_name == JS_ATOM__star_) {
-                /* export ns from */
-                *pmodule = m;
-                *pme = me;
-                return JS_RESOLVE_RES_FOUND;
+                node->has_terminal = true;
+                node->terminal.type = JS_RESOLVE_ORIGIN_NAMESPACE;
+                node->terminal.module = target;
             } else {
-                return js_resolve_export1(ctx, pmodule, pme, m1,
-                                          me->local_name, s);
+                node->alias_edge = true;
+                if (js_resolve_graph_add_target(ctx, graph, index, target,
+                                                me->local_name, true) < 0)
+                    return -1;
+            }
+        } else {
+            int i;
+            bool imported = false;
+            if (!m->init_func) {
+                for(i = 0; i < m->import_entries_count; i++) {
+                   JSImportEntry *mi = &m->import_entries[i];
+                    JSModuleDef *target;
+                    if (mi->var_idx != me->u.local.var_idx)
+                        continue;
+                    target = m->req_module_entries[mi->req_module_idx].module;
+                    if (mi->import_name == JS_ATOM__star_) {
+                        node->has_terminal = true;
+                        node->terminal.type = JS_RESOLVE_ORIGIN_NAMESPACE;
+                        node->terminal.module = target;
+                    } else {
+                        node->alias_edge = true;
+                        if (js_resolve_graph_add_target(ctx, graph, index,
+                                                       target, mi->import_name,
+                                                       true) < 0)
+                            return -1;
+                    }
+                    imported = true;
+                    break;
+                }
+            }
+            if (!imported) {
+                node->has_terminal = true;
+                node->terminal.type = JS_RESOLVE_ORIGIN_LOCAL;
+                node->terminal.module = m;
+                node->terminal.entry = me;
+                node->terminal.name = me->export_name;
+                node->terminal.var_idx = m->init_func ? -1 : me->u.local.var_idx;
             }
         }
     } else {
-        if (export_name != JS_ATOM_default) {
-            /* not found in direct or indirect exports: try star exports */
+        if (include_runtime && (has_runtime_entry || m->open_exports)) {
+            node->has_candidate = true;
+            node->candidate.type = JS_RESOLVE_ORIGIN_RUNTIME;
+            node->candidate.module = m;
+            node->candidate.entry = has_runtime_entry ?
+                find_export_entry(ctx, m, name) : NULL;
+            node->candidate.name = name;
+        }
+        if (name != JS_ATOM_default) {
             int i;
-
             for(i = 0; i < m->star_export_entries_count; i++) {
                 JSStarExportEntry *se = &m->star_export_entries[i];
-                JSModuleDef *m1, *res_m;
-                JSExportEntry *res_me;
-                JSResolveResultEnum ret;
-
-                m1 = m->req_module_entries[se->req_module_idx].module;
-                ret = js_resolve_export1(ctx, &res_m, &res_me, m1,
-                                         export_name, s);
-                if (ret == JS_RESOLVE_RES_AMBIGUOUS ||
-                    ret == JS_RESOLVE_RES_EXCEPTION) {
-                    return ret;
-                } else if (ret == JS_RESOLVE_RES_FOUND) {
-                    if (*pme != NULL) {
-                        if (*pmodule != res_m ||
-                            res_me->local_name != (*pme)->local_name) {
-                            *pmodule = NULL;
-                            *pme = NULL;
-                            return JS_RESOLVE_RES_AMBIGUOUS;
-                        }
-                    } else {
-                        *pmodule = res_m;
-                        *pme = res_me;
-                    }
-                }
+                JSModuleDef *target =
+                    m->req_module_entries[se->req_module_idx].module;
+                if (js_resolve_graph_add_target(ctx, graph, index, target,
+                                                name, false) < 0)
+                    return -1;
             }
-            if (*pme != NULL)
-                return JS_RESOLVE_RES_FOUND;
         }
-        return JS_RESOLVE_RES_NOT_FOUND;
+    }
+    return 0;
+}
+
+static int js_resolve_graph_tarjan(JSContext *ctx, JSResolveGraph *graph,
+                                   int index)
+{
+    JSResolveGraphNode *node = &graph->nodes[index];
+    int edge_index;
+
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    node->tarjan_index = graph->tarjan_next_index;
+    node->lowlink = graph->tarjan_next_index++;
+    if (js_resize_array(ctx, (void **)&graph->stack, sizeof(graph->stack[0]),
+                        &graph->stack_size, graph->stack_count + 1))
+        return -1;
+    graph->stack[graph->stack_count++] = index;
+    node->on_stack = true;
+
+    for(edge_index = node->first_edge; edge_index >= 0;
+        edge_index = graph->edges[edge_index].next) {
+        int target = graph->edges[edge_index].target;
+        int target_index = graph->nodes[target].tarjan_index;
+        if (target_index < 0) {
+            if (js_resolve_graph_tarjan(ctx, graph, target) < 0)
+                return -1;
+            graph->nodes[index].lowlink =
+                min_int(graph->nodes[index].lowlink,
+                        graph->nodes[target].lowlink);
+        } else if (graph->nodes[target].on_stack) {
+            graph->nodes[index].lowlink =
+                min_int(graph->nodes[index].lowlink, target_index);
+        }
+    }
+    if (graph->nodes[index].lowlink == graph->nodes[index].tarjan_index) {
+        int member;
+        do {
+            member = graph->stack[--graph->stack_count];
+            graph->nodes[member].on_stack = false;
+            graph->nodes[member].component = graph->component_count;
+            graph->nodes[member].next_member =
+                graph->component_heads[graph->component_count];
+            graph->component_heads[graph->component_count] = member;
+        } while (member != index);
+        graph->component_count++;
+    }
+    return 0;
+}
+
+static bool js_resolve_origin_equal(const JSResolveOrigin *a,
+                                    const JSResolveOrigin *b)
+{
+    if (a->type != b->type || a->module != b->module)
+        return false;
+    switch(a->type) {
+    case JS_RESOLVE_ORIGIN_NAMESPACE:
+        return true;
+    case JS_RESOLVE_ORIGIN_LOCAL:
+        if (a->module->init_func)
+            return a->name == b->name;
+        return a->var_idx == b->var_idx;
+    case JS_RESOLVE_ORIGIN_RUNTIME:
+        return a->name == b->name;
+    }
+    return false;
+}
+
+static void js_resolve_component_add_origin(JSResolveOrigin *origin,
+                                            bool *has_origin,
+                                            bool *ambiguous,
+                                            const JSResolveOrigin *other)
+{
+    if (!*has_origin) {
+        *origin = *other;
+        *has_origin = true;
+    } else if (!js_resolve_origin_equal(origin, other)) {
+        *ambiguous = true;
     }
 }
 
-/* If the return value is JS_RESOLVE_RES_FOUND, return the module
-  (*pmodule) and the corresponding local export entry
-  (*pme). Otherwise return (NULL, NULL) */
-static JSResolveResultEnum js_resolve_export(JSContext *ctx,
-                                             JSModuleDef **pmodule,
-                                             JSExportEntry **pme,
-                                             JSModuleDef *m,
-                                             JSAtom export_name)
+static void js_resolve_graph_free(JSContext *ctx, JSResolveGraph *graph)
 {
-    JSResolveState ss, *s = &ss;
     int i;
+    for(i = 0; i < graph->nodes_count; i++)
+        JS_FreeAtom(ctx, graph->nodes[i].name);
+    js_free(ctx, graph->nodes);
+    js_free(ctx, graph->node_map);
+    js_free(ctx, graph->edges);
+    js_free(ctx, graph->stack);
+    js_free(ctx, graph->component_heads);
+}
+
+static JSResolveResultEnum js_resolve_export(JSContext *ctx,
+                                             JSResolvedExport *resolved,
+                                             JSModuleDef *m,
+                                             JSAtom export_name,
+                                             bool include_runtime_exports)
+{
+    JSResolveGraph graph = { 0 };
+    JSResolveComponent *components = NULL;
+    JSResolveResultEnum result = JS_RESOLVE_RES_EXCEPTION;
+    int root, i, component;
+
+    memset(resolved, 0, sizeof(*resolved));
+    if (js_resolve_graph_get_node(ctx, &graph, m, export_name,
+                                  include_runtime_exports, &root) < 0)
+        goto done;
+    for(i = 0; i < graph.nodes_count; i++) {
+        if (js_resolve_graph_expand_node(ctx, &graph, i) < 0)
+            goto done;
+    }
+    graph.component_heads = js_malloc(ctx, sizeof(graph.component_heads[0]) *
+                                      graph.nodes_count);
+    if (!graph.component_heads)
+        goto done;
+    for(i = 0; i < graph.nodes_count; i++)
+        graph.component_heads[i] = -1;
+    for(i = 0; i < graph.nodes_count; i++) {
+        if (graph.nodes[i].tarjan_index < 0 &&
+            js_resolve_graph_tarjan(ctx, &graph, i) < 0)
+            goto done;
+    }
+    components = js_mallocz(ctx, sizeof(components[0]) * graph.component_count);
+    if (!components)
+        goto done;
+    for(i = 0; i < graph.nodes_count; i++) {
+        JSResolveGraphNode *node = &graph.nodes[i];
+        JSResolveComponent *summary = &components[node->component];
+        if (node->has_terminal)
+            js_resolve_component_add_origin(&summary->origin,
+                                            &summary->has_origin,
+                                            &summary->ambiguous,
+                                            &node->terminal);
+        if (node->has_candidate)
+            js_resolve_component_add_origin(&summary->fallback,
+                                            &summary->has_fallback,
+                                            &summary->fallback_ambiguous,
+                                            &node->candidate);
+    }
+    /* Resolve dependency components before considering this component's
+       open-export fallbacks. No module is mutated while probing the graph. */
+    for(component = 0; component < graph.component_count; component++) {
+        JSResolveComponent *summary = &components[component];
+        for(i = graph.component_heads[component]; i >= 0;
+            i = graph.nodes[i].next_member) {
+            JSResolveGraphNode *node = &graph.nodes[i];
+            int edge_index;
+            for(edge_index = node->first_edge; edge_index >= 0;
+                edge_index = graph.edges[edge_index].next) {
+                JSResolveComponent *child;
+                int target = graph.edges[edge_index].target;
+                if (graph.nodes[target].component == component)
+                    continue;
+                child = &components[graph.nodes[target].component];
+                if (child->has_origin)
+                    js_resolve_component_add_origin(&summary->origin,
+                                                    &summary->has_origin,
+                                                    &summary->ambiguous,
+                                                    &child->origin);
+                summary->ambiguous |= child->ambiguous;
+            }
+        }
+        if (!summary->has_origin && summary->has_fallback) {
+            summary->origin = summary->fallback;
+            summary->has_origin = true;
+            summary->ambiguous = summary->fallback_ambiguous;
+        }
+    }
+    {
+        JSResolveGraphNode *node = &graph.nodes[root];
+        JSResolveComponent *summary = &components[node->component];
+        if (summary->has_origin) {
+            JSResolveOrigin *origin = &summary->origin;
+            if (summary->ambiguous) {
+                result = JS_RESOLVE_RES_AMBIGUOUS;
+            } else if (origin->type == JS_RESOLVE_ORIGIN_NAMESPACE) {
+                resolved->is_namespace = true;
+                resolved->namespace_module = origin->module;
+                result = JS_RESOLVE_RES_FOUND;
+            } else {
+                resolved->module = origin->module;
+                resolved->entry = origin->entry;
+                resolved->name = origin->name;
+                resolved->is_runtime_candidate =
+                    origin->type == JS_RESOLVE_ORIGIN_RUNTIME;
+                result = JS_RESOLVE_RES_FOUND;
+            }
+        } else {
+            result = JS_RESOLVE_RES_NOT_FOUND;
+            for(i = root; graph.nodes[i].alias_edge;
+                i = graph.edges[graph.nodes[i].first_edge].target) {
+                if (graph.nodes[i].on_stack) {
+                    result = JS_RESOLVE_RES_CIRCULAR;
+                    break;
+                }
+                graph.nodes[i].on_stack = true;
+            }
+        }
+    }
+ done:
+    js_free(ctx, components);
+    js_resolve_graph_free(ctx, &graph);
+    return result;
+}
+
+static JSResolveResultEnum js_resolve_import(JSContext *ctx,
+                                             JSResolvedExport *resolved,
+                                             JSModuleDef *m,
+                                             JSAtom import_name)
+{
     JSResolveResultEnum ret;
 
-    s->array = NULL;
-    s->size = 0;
-    s->count = 0;
-
-    ret = js_resolve_export1(ctx, pmodule, pme, m, export_name, s);
-
-    for(i = 0; i < s->count; i++)
-        JS_FreeAtom(ctx, s->array[i].name);
-    js_free(ctx, s->array);
-
+    ret = js_resolve_export(ctx, resolved, m, import_name, true);
+    if (ret == JS_RESOLVE_RES_FOUND && resolved->is_runtime_candidate &&
+        !resolved->entry) {
+        resolved->entry = js_reserve_module_export(ctx, resolved->module,
+                                                   resolved->name);
+        if (!resolved->entry)
+            return JS_RESOLVE_RES_EXCEPTION;
+    }
     return ret;
 }
 
-static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
-                                              JSExportEntry *me,
-                                              JSResolveState *s)
-{
-    JSVarRef *var_ref = me->u.local.var_ref;
-    int i;
-
-    if (!var_ref) {
-        if (!m->func_initialized)
-            return NULL;
-        JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
-        var_ref = p->u.func.var_refs[me->u.local.var_idx];
-    }
-    if (var_ref)
-        return var_ref;
-    /* the slot is a re-exported import whose source is not linked yet: follow
-       the import alias, guarding against re-export cycles like js_resolve_export1 */
-    for(i = 0; i < m->import_entries_count; i++) {
-        JSImportEntry *mi = &m->import_entries[i];
-        JSModuleDef *m1, *res_m;
-        JSExportEntry *res_me;
-
-        if (mi->var_idx != me->u.local.var_idx)
-            continue;
-        if (find_resolve_entry(s, m, mi->import_name) >= 0)
-            return NULL;
-        if (add_resolve_entry(ctx, s, m, mi->import_name) < 0)
-            return NULL;
-        m1 = m->req_module_entries[mi->req_module_idx].module;
-        if (js_resolve_export1(ctx, &res_m, &res_me, m1, mi->import_name, s) ==
-                JS_RESOLVE_RES_FOUND &&
-            res_me->local_name != JS_ATOM__star_)
-            return js_get_local_export_var_ref1(ctx, res_m, res_me, s);
-        break;
-    }
-    return NULL;
-}
-
-/* var_ref of a local export. For a re-exported import the slot is NULL until
-   the source is linked, so follow the import alias; returns NULL if
-   unresolvable (e.g. a re-export cycle with no concrete binding). */
 static JSVarRef *js_get_local_export_var_ref(JSContext *ctx, JSModuleDef *m,
                                              JSExportEntry *me)
 {
-    JSResolveState ss, *s = &ss;
-    JSVarRef *var_ref;
-    int i;
+    JSVarRef *var_ref = me->u.local.var_ref;
 
-    s->array = NULL;
-    s->size = 0;
-    s->count = 0;
-    var_ref = js_get_local_export_var_ref1(ctx, m, me, s);
-    for(i = 0; i < s->count; i++)
-        JS_FreeAtom(ctx, s->array[i].name);
-    js_free(ctx, s->array);
+    if (!var_ref && m->func_initialized && !m->init_func) {
+        JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
+        var_ref = p->u.func.var_refs[me->u.local.var_idx];
+    }
     return var_ref;
 }
 
@@ -32410,7 +33524,6 @@ typedef struct ExportedNameEntry {
     JSAtom export_name;
     ExportedNameEntryEnum export_type;
     union {
-        JSExportEntry *me; /* using when the list is built */
         JSVarRef *var_ref; /* EXPORTED_NAME_NORMAL */
         JSModuleDef *module; /* for EXPORTED_NAME_NS */
     } u;
@@ -32455,6 +33568,8 @@ static __exception int get_exported_names(JSContext *ctx,
 
     for(i = 0; i < m->export_entries_count; i++) {
         JSExportEntry *me = &m->export_entries[i];
+        if (me->runtime_defined && !m->init_func && from_star)
+            continue;
         if (from_star && me->export_name == JS_ATOM_default)
             continue;
         j = find_exported_name(s, me->export_name);
@@ -32465,14 +33580,6 @@ static __exception int get_exported_names(JSContext *ctx,
                 return -1;
             en = &s->exported_names[s->exported_names_count++];
             en->export_name = me->export_name;
-            /* avoid a second lookup for simple module exports */
-            if (from_star || me->export_type != JS_EXPORT_TYPE_LOCAL)
-                en->u.me = NULL;
-            else
-                en->u.me = me;
-        } else {
-            en = &s->exported_names[j];
-            en->u.me = NULL;
         }
     }
     for(i = 0; i < m->star_export_entries_count; i++) {
@@ -32495,34 +33602,11 @@ static const JSClassExoticMethods js_module_ns_exotic_methods = {
     .has_property = js_module_ns_has,
 };
 
-static int exported_names_cmp(const void *p1, const void *p2, void *opaque)
-{
-    JSContext *ctx = opaque;
-    const ExportedNameEntry *me1 = p1;
-    const ExportedNameEntry *me2 = p2;
-    JSValue str1, str2;
-    int ret;
-
-    /* XXX: should avoid allocation memory in atom comparison */
-    str1 = JS_AtomToString(ctx, me1->export_name);
-    str2 = JS_AtomToString(ctx, me2->export_name);
-    if (JS_IsException(str1) || JS_IsException(str2)) {
-        /* XXX: raise an error ? */
-        ret = 0;
-    } else {
-        ret = js_string_compare(JS_VALUE_GET_STRING(str1),
-                                JS_VALUE_GET_STRING(str2));
-    }
-    JS_FreeValue(ctx, str1);
-    JS_FreeValue(ctx, str2);
-    return ret;
-}
-
 static JSValue js_module_ns_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
                                      void *opaque)
 {
     JSModuleDef *m = opaque;
-    return JS_GetModuleNamespace(ctx, m);
+    return js_get_module_namespace(ctx, m);
 }
 
 static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
@@ -32530,8 +33614,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     JSValue obj;
     JSObject *p;
     GetExportNamesState s_s, *s = &s_s;
-    int i, ret;
-    JSProperty *pr;
+    int i, ret, initial_export_count = m->export_entries_count;
 
     obj = JS_NewObjectClass(ctx, JS_CLASS_MODULE_NS);
     if (JS_IsException(obj))
@@ -32548,17 +33631,9 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     for(i = 0; i < s->exported_names_count; i++) {
         ExportedNameEntry *en = &s->exported_names[i];
         JSResolveResultEnum res;
-        JSExportEntry *res_me;
-        JSModuleDef *res_m;
+        JSResolvedExport resolved;
 
-        if (en->u.me) {
-            res_me = en->u.me; /* fast case: no resolution needed */
-            res_m = m;
-            res = JS_RESOLVE_RES_FOUND;
-        } else {
-            res = js_resolve_export(ctx, &res_m, &res_me, m,
-                                    en->export_name);
-        }
+        res = js_resolve_import(ctx, &resolved, m, en->export_name);
         if (res != JS_RESOLVE_RES_FOUND) {
             if (res != JS_RESOLVE_RES_AMBIGUOUS) {
                 /* for a re-export the binding is missing from the target
@@ -32576,24 +33651,22 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
             }
             en->export_type = EXPORTED_NAME_AMBIGUOUS;
         } else {
-            if (res_me->local_name == JS_ATOM__star_) {
+            if (resolved.is_namespace) {
                 en->export_type = EXPORTED_NAME_NS;
-                en->u.module = res_m->req_module_entries[res_me->u.req_module_idx].module;
+                en->u.module = resolved.namespace_module;
             } else {
                 en->export_type = EXPORTED_NAME_NORMAL;
-                /* follow the import alias when the slot is NULL (cyclic
-                   re-export of an imported binding) */
-                en->u.var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
+                en->u.var_ref = js_get_local_export_var_ref(ctx,
+                                                           resolved.module,
+                                                           resolved.entry);
             }
         }
     }
 
-    /* sort the exported names */
-    rqsort(s->exported_names, s->exported_names_count,
-           sizeof(s->exported_names[0]), exported_names_cmp, ctx);
-
     for(i = 0; i < s->exported_names_count; i++) {
         ExportedNameEntry *en = &s->exported_names[i];
+        if (js_module_namespace_export_hidden(m, en->export_name))
+            continue;
         switch(en->export_type) {
         case EXPORTED_NAME_NORMAL:
             {
@@ -32603,13 +33676,9 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                                                   m, en->export_name);
                     goto fail;
                 }
-                pr = add_property(ctx, p, en->export_name,
-                                  JS_PROP_ENUMERABLE | JS_PROP_WRITABLE |
-                                  JS_PROP_VARREF);
-                if (!pr)
+                if (js_module_ns_add_binding(ctx, m, p, en->export_name,
+                                             var_ref) < 0)
                     goto fail;
-                JS_REF_COUNT(var_ref)++;
-                pr->u.var_ref = var_ref;
             }
             break;
         case EXPORTED_NAME_NS:
@@ -32623,6 +33692,12 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
         default:
             break;
         }
+    }
+    for (i = initial_export_count; i < m->export_entries_count; i++) {
+        JSExportEntry *me = &m->export_entries[i];
+        if (js_module_ns_add_binding(ctx, m, p, me->export_name,
+                                     me->u.local.var_ref) < 0)
+            goto fail;
     }
 
     js_free(ctx, s->exported_names);
@@ -32639,14 +33714,11 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     return JS_EXCEPTION;
 }
 
-JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
+static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m)
 {
     if (js_check_module_owner(ctx, m) < 0)
         return JS_EXCEPTION;
-    /* A source module's namespace export set becomes stable at linking.  In
-       particular, building a namespace through an export-star facade before
-       then would freeze a stale set while JS_DefineModuleExport can still add
-       runtime names to the provider. */
+    /* Static export-star names require a linked dependency graph. */
     if (!m->init_func && m->status == JS_MODULE_STATUS_UNLINKED) {
         return JS_ThrowTypeError(ctx,
                                  "module must be linked before its namespace is accessed");
@@ -32659,6 +33731,13 @@ JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
         m->module_ns = val;
     }
     return js_dup(m->module_ns);
+}
+
+JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
+{
+    if (js_check_module_public(ctx, m) < 0)
+        return JS_EXCEPTION;
+    return js_get_module_namespace(ctx, m);
 }
 
 #ifdef ENABLE_DUMPS // JS_DUMP_MODULE_RESOLVE
@@ -32681,6 +33760,7 @@ static int js_resolve_module_txn(JSContext *ctx, JSModuleDef *m,
     int i;
     JSModuleDef *m1;
 
+    m->host_bindings_sealed = true;
     if (m->resolved)
         return 0;
     if (m->resolving) {
@@ -32704,7 +33784,7 @@ static int js_resolve_module_txn(JSContext *ctx, JSModuleDef *m,
         if (!m1) {
             m1 = js_host_resolve_imported_module_atom(ctx, m->module_name,
                                                       rme->module_name,
-                                                      rme->attributes);
+                                                      rme->attributes, 0);
         }
         if (!m1)
             goto fail;
@@ -32781,6 +33861,58 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
     return var_ref;
 }
 
+static int js_check_module_host_bindings(JSContext *ctx,
+                                         const JSModuleDef *module_def,
+                                         const JSFunctionBytecode *bytecode)
+{
+    int index;
+
+    for (index = 0; index < bytecode->closure_var_count; index++) {
+        const JSClosureVar *cv = &bytecode->closure_var[index];
+        const JSModuleHostBinding *hb;
+        if (!cv->is_host)
+            continue;
+        if (cv->closure_type != JS_CLOSURE_MODULE_DECL ||
+            !cv->is_lexical || cv->is_const || cv->var_kind != JS_VAR_NORMAL ||
+            cv->var_idx >= module_def->host_bindings_count)
+            goto invalid;
+        hb = &module_def->host_bindings[cv->var_idx];
+        if (hb->shadowed || hb->name != cv->var_name || hb->var_idx != index)
+            goto invalid;
+    }
+    for (index = 0; index < module_def->host_bindings_count; index++) {
+        const JSModuleHostBinding *hb = &module_def->host_bindings[index];
+        const JSClosureVar *cv;
+        if (hb->shadowed) {
+            int closure_index;
+            bool source_binding_found = false;
+            if (hb->var_idx != -1)
+                goto invalid;
+            for (closure_index = 0;
+                 closure_index < bytecode->closure_var_count;
+                 closure_index++) {
+                cv = &bytecode->closure_var[closure_index];
+                if (!cv->is_host && cv->var_name == hb->name) {
+                    source_binding_found = true;
+                    break;
+                }
+            }
+            if (!source_binding_found)
+                goto invalid;
+            continue;
+        }
+        if (hb->var_idx < 0 || hb->var_idx >= bytecode->closure_var_count)
+            goto invalid;
+        cv = &bytecode->closure_var[hb->var_idx];
+        if (!cv->is_host || cv->var_idx != index)
+            goto invalid;
+    }
+    return 0;
+ invalid:
+    JS_ThrowSyntaxError(ctx, "invalid module host binding metadata");
+    return -1;
+}
+
 /* Create the <eval> function associated with the module */
 static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
 {
@@ -32791,13 +33923,18 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
     JSObject *p;
 
     bfunc = m->func_obj;
+    if (JS_VALUE_GET_TAG(bfunc) != JS_TAG_FUNCTION_BYTECODE) {
+        JS_ThrowTypeError(ctx, "module bytecode expected");
+        return -1;
+    }
+    b = JS_VALUE_GET_PTR(bfunc);
+    if (js_check_module_host_bindings(ctx, m, b) < 0)
+        return -1;
     func_obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
                                       JS_CLASS_BYTECODE_FUNCTION);
 
     if (JS_IsException(func_obj))
         return -1;
-    b = JS_VALUE_GET_PTR(bfunc);
-
     p = JS_VALUE_GET_OBJ(func_obj);
     p->u.func.function_bytecode = b;
     JS_REF_COUNT(b)++;
@@ -32824,6 +33961,17 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
                 var_refs[i] = var_ref;
             }
         }
+    }
+    for (i = 0; i < m->host_bindings_count; i++) {
+        JSModuleHostBinding *hb = &m->host_bindings[i];
+        JSVarRef *var_ref;
+        if (hb->shadowed)
+            continue;
+        var_ref = p->u.func.var_refs[hb->var_idx];
+        JS_REF_COUNT(var_ref)++;
+        hb->var_ref = var_ref;
+        var_ref->value = hb->value;
+        hb->value = JS_UNINITIALIZED;
     }
     m->func_obj = func_obj;
     JS_FreeValue(ctx, bfunc);
@@ -32855,6 +34003,7 @@ static int js_create_module_function_pass(JSContext *ctx, JSModuleDef *m,
         JS_ThrowInternalError(ctx, "module dependency was not resolved");
         return -1;
     }
+    m->host_bindings_sealed = true;
     if (m->status >= JS_MODULE_STATUS_LINKED ||
         m->func_creating || m->func_create_state == state)
         return 0;
@@ -32902,7 +34051,7 @@ static int js_create_module_function_pass(JSContext *ctx, JSModuleDef *m,
                lookup closes the in-flight cycle without invoking the loader
                again, and also applies relative-name normalization. */
             rme->module = js_host_resolve_imported_module_atom(
-                ctx, m->module_name, rme->module_name, rme->attributes);
+                ctx, m->module_name, rme->module_name, rme->attributes, 0);
             if (!rme->module) {
                 if (!JS_HasException(ctx)) {
                     char buf[ATOM_GET_STR_BUF_SIZE];
@@ -32967,12 +34116,14 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
 
     if (m->status == JS_MODULE_STATUS_LINKING ||
         m->status == JS_MODULE_STATUS_LINKED ||
+        m->status == JS_MODULE_STATUS_EVALUATING ||
         m->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
         m->status == JS_MODULE_STATUS_EVALUATED)
         return index;
 
     assert(m->status == JS_MODULE_STATUS_UNLINKED);
     m->status = JS_MODULE_STATUS_LINKING;
+    m->graph_async = m->has_tla;
     m->dfs_index = index;
     m->dfs_ancestor_index = index;
     index++;
@@ -32988,8 +34139,10 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             goto fail;
         assert(m1->status == JS_MODULE_STATUS_LINKING ||
                m1->status == JS_MODULE_STATUS_LINKED ||
+               m1->status == JS_MODULE_STATUS_EVALUATING ||
                m1->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
                m1->status == JS_MODULE_STATUS_EVALUATED);
+        m->graph_async |= m1->graph_async;
         if (m1->status == JS_MODULE_STATUS_LINKING) {
             m->dfs_ancestor_index = min_int(m->dfs_ancestor_index,
                                             m1->dfs_ancestor_index);
@@ -33017,15 +34170,16 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
         if (me->export_type == JS_EXPORT_TYPE_INDIRECT &&
             me->local_name != JS_ATOM__star_) {
             JSResolveResultEnum ret;
-            JSExportEntry *res_me;
-            JSModuleDef *res_m, *m1;
+            JSResolvedExport resolved;
+            JSModuleDef *m1;
+            JSAtom import_name = me->local_name;
             m1 = m->req_module_entries[me->u.req_module_idx].module;
-            ret = js_resolve_export(ctx, &res_m, &res_me, m1, me->local_name);
+            ret = js_resolve_import(ctx, &resolved, m1, import_name);
             if (ret != JS_RESOLVE_RES_FOUND) {
                 /* the binding is missing from the re-exported module m1, not
                    from the re-exporting module m; report m1 and the name being
                    looked up there, matching the direct-import diagnostic */
-                js_resolve_export_throw_error(ctx, ret, m1, me->local_name);
+                js_resolve_export_throw_error(ctx, ret, m1, import_name);
                 goto fail;
             }
         }
@@ -33062,7 +34216,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             if (mi->import_name == JS_ATOM__star_) {
                 JSValue val;
                 /* name space import */
-                val = JS_GetModuleNamespace(ctx, m1);
+                val = js_get_module_namespace(ctx, m1);
                 if (JS_IsException(val))
                     goto fail;
                 /* Linking can be retried after another import/export fails.
@@ -33074,21 +34228,17 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
 
             } else {
                 JSResolveResultEnum ret;
-                JSExportEntry *res_me;
-                JSModuleDef *res_m;
+                JSResolvedExport resolved;
 
-                ret = js_resolve_export(ctx, &res_m,
-                                        &res_me, m1, mi->import_name);
+                ret = js_resolve_import(ctx, &resolved, m1, mi->import_name);
                 if (ret != JS_RESOLVE_RES_FOUND) {
                     js_resolve_export_throw_error(ctx, ret, m1, mi->import_name);
                     goto fail;
                 }
-                if (res_me->local_name == JS_ATOM__star_) {
+                if (resolved.is_namespace) {
                     JSValue val;
-                    JSModuleDef *m2;
                     /* name space import from */
-                    m2 = res_m->req_module_entries[res_me->u.req_module_idx].module;
-                    val = JS_GetModuleNamespace(ctx, m2);
+                    val = js_get_module_namespace(ctx, resolved.namespace_module);
                     if (JS_IsException(val))
                         goto fail;
                     var_ref = js_create_module_var(ctx, true);
@@ -33103,16 +34253,16 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                     module_trace(ctx, "namespace from\n");
 
                 } else {
-                    /* follow the import alias when the slot is NULL (cyclic
-                       re-export of an imported binding) */
-                    var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
+                    var_ref = js_get_local_export_var_ref(ctx, resolved.module,
+                                                         resolved.entry);
                     if (!var_ref) {
                         char buf2[ATOM_GET_STR_BUF_SIZE];
                         char buf3[ATOM_GET_STR_BUF_SIZE];
                         JS_ThrowSyntaxError(ctx,
                             "circular import: binding '%s' is not resolvable in module '%s'",
                             JS_AtomGetStr(ctx, buf2, sizeof(buf2), mi->import_name),
-                            JS_AtomGetStr(ctx, buf3, sizeof(buf3), res_m->module_name));
+                            JS_AtomGetStr(ctx, buf3, sizeof(buf3),
+                                          resolved.module->module_name));
                         goto fail;
                     }
                     JS_REF_COUNT(var_ref)++;
@@ -33155,11 +34305,19 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
 
     assert(m->dfs_ancestor_index <= m->dfs_index);
     if (m->dfs_index == m->dfs_ancestor_index) {
+        bool graph_async = false;
+        JSModuleDef *module_def;
+        for (module_def = *pstack_top; ; module_def = module_def->stack_prev) {
+            graph_async |= module_def->graph_async;
+            if (module_def == m)
+                break;
+        }
         for(;;) {
             /* pop m1 from stack */
             m1 = *pstack_top;
             *pstack_top = m1->stack_prev;
             m1->status = JS_MODULE_STATUS_LINKED;
+            m1->graph_async = graph_async;
             if (m1 == m)
                 break;
         }
@@ -33189,6 +34347,7 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
 #endif
     assert(m->status == JS_MODULE_STATUS_UNLINKED ||
            m->status == JS_MODULE_STATUS_LINKED ||
+           m->status == JS_MODULE_STATUS_EVALUATING ||
            m->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
            m->status == JS_MODULE_STATUS_EVALUATED);
     stack_top = NULL;
@@ -33203,24 +34362,59 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
     }
     assert(stack_top == NULL);
     assert(m->status == JS_MODULE_STATUS_LINKED ||
+           m->status == JS_MODULE_STATUS_EVALUATING ||
            m->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
            m->status == JS_MODULE_STATUS_EVALUATED);
     return 0;
 }
 
-void* JS_DefineModuleExport(JSContext *ctx, JSModuleDef *m, JSAtom name, JSValue val)
+static int js_check_runtime_export_name(JSContext *ctx, JSModuleDef *m,
+                                        JSAtom name)
+{
+    JSResolvedExport resolved;
+    JSResolveResultEnum ret;
+
+    if (name == JS_ATOM_default || m->star_export_entries_count == 0)
+        return 1;
+    if (m->status < JS_MODULE_STATUS_LINKED) {
+        JS_ThrowTypeError(ctx,
+                          "module with star exports must be linked before runtime exports are added");
+        return -1;
+    }
+    ret = js_resolve_export(ctx, &resolved, m, name, false);
+    if (ret == JS_RESOLVE_RES_NOT_FOUND)
+        return 1;
+    if (ret == JS_RESOLVE_RES_FOUND && resolved.is_runtime_candidate &&
+        resolved.module == m && resolved.name == name)
+        return 1;
+    return ret == JS_RESOLVE_RES_EXCEPTION ? -1 : 0;
+}
+
+static void *js_define_module_export(JSContext *ctx, JSModuleDef *m,
+                                     JSAtom name, JSValue val,
+                                     bool allow_staged)
 {
     JSExportEntry *me;
     JSVarRef *var_ref;
     bool is_new;
 
-    if (js_check_module_owner(ctx, m) < 0) {
+    if (allow_staged ? js_check_module_owner(ctx, m) < 0
+                     : js_check_module_public(ctx, m) < 0) {
         JS_FreeValue(ctx, val);
         return NULL;
     }
 
     me = find_export_entry(ctx, m, name);
     is_new = (me == NULL);
+    if (is_new && !allow_staged) {
+        int ret = js_check_runtime_export_name(ctx, m, name);
+        if (ret <= 0) {
+            JS_FreeValue(ctx, val);
+            if (ret == 0)
+                JS_ThrowTypeError(ctx, "cannot replace a statically declared export");
+            return NULL;
+        }
+    }
     if (me && me->export_type != JS_EXPORT_TYPE_LOCAL) {
         JS_FreeValue(ctx, val);
         JS_ThrowTypeError(ctx, "cannot replace a statically declared export");
@@ -33231,7 +34425,7 @@ void* JS_DefineModuleExport(JSContext *ctx, JSModuleDef *m, JSAtom name, JSValue
         JS_ThrowTypeError(ctx, "cannot replace a statically declared export");
         return NULL;
     }
-    if (is_new && !m->mutable_namespace &&
+    if (is_new && !m->mutable_namespace && !m->open_exports &&
         (!JS_IsUndefined(m->module_ns) ||
          m->status != JS_MODULE_STATUS_UNLINKED)) {
         JS_FreeValue(ctx, val);
@@ -33277,10 +34471,56 @@ void* JS_DefineModuleExport(JSContext *ctx, JSModuleDef *m, JSAtom name, JSValue
             }
             return NULL;
         }
+    } else if (!JS_IsUndefined(m->module_ns) &&
+               js_module_ns_add_binding(ctx, m, JS_VALUE_GET_OBJ(m->module_ns),
+                                         name, var_ref) < 0) {
+        JS_FreeValue(ctx, val);
+        if (is_new) {
+            free_var_ref(ctx->rt, var_ref);
+            JS_FreeAtom(ctx, me->export_name);
+            JS_FreeAtom(ctx, me->local_name);
+            m->export_entries_count--;
+        }
+        return NULL;
     }
     set_value(ctx, var_ref->pvalue, val);
 
     return var_ref;
+}
+
+void* JS_DefineModuleExport(JSContext *ctx, JSModuleDef *m, JSAtom name,
+                            JSValue val)
+{
+    return js_define_module_export(ctx, m, name, val, false);
+}
+
+int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module_def,
+                             JSAtom atom, JSValue value)
+{
+    JSExportEntry *entry;
+    void *var_ref;
+
+    if (js_check_module_owner(ctx, module_def) < 0) {
+        JS_FreeValue(ctx, value);
+        return -1;
+    }
+    entry = find_export_entry(ctx, module_def, atom);
+    if (entry && (entry->export_type != JS_EXPORT_TYPE_LOCAL ||
+                  !entry->runtime_defined)) {
+        JS_FreeValue(ctx, value);
+        return 0;
+    }
+    if (!entry) {
+        int ret = js_check_runtime_export_name(ctx, module_def, atom);
+        if (ret <= 0) {
+            JS_FreeValue(ctx, value);
+            return ret;
+        }
+    }
+    var_ref = js_define_module_export(ctx, module_def, atom, value, true);
+    if (!var_ref)
+        return -1;
+    return 1;
 }
 
 void JS_FreeModuleExport(JSRuntime* rt, void* module_var) {
@@ -33319,7 +34559,7 @@ JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
 
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m)
 {
-    if (js_check_module_owner(ctx, m) < 0)
+    if (js_check_module_public(ctx, m) < 0)
         return JS_ATOM_NULL;
     return JS_DupAtom(ctx, m->module_name);
 }
@@ -33338,6 +34578,21 @@ JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m)
         m->meta_obj = obj;
     }
     return js_dup(obj);
+}
+
+int JS_IsModuleImportMetaInitialized(JSContext *ctx, JSModuleDef *m)
+{
+    if (js_check_module_owner(ctx, m) < 0)
+        return -1;
+    return m->import_meta_initialized;
+}
+
+int JS_MarkModuleImportMetaInitialized(JSContext *ctx, JSModuleDef *m)
+{
+    if (js_check_module_owner(ctx, m) < 0)
+        return -1;
+    m->import_meta_initialized = true;
+    return 0;
 }
 
 static JSValue js_import_meta(JSContext *ctx)
@@ -33414,7 +34669,7 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
     JSValue evaluate_resolving_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
     JSValueConst func_data[3];
 
-    m = js_host_resolve_imported_module(ctx, basename, filename, attributes);
+    m = js_host_resolve_imported_module(ctx, basename, filename, attributes, 1);
     if (!m)
         goto fail;
 
@@ -33428,7 +34683,7 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
     if (JS_IsException(evaluate_promise))
         goto fail;
 
-    ns = JS_GetModuleNamespace(ctx, m);
+    ns = js_get_module_namespace(ctx, m);
     if (JS_IsException(ns))
         goto fail;
 
@@ -33490,6 +34745,17 @@ JSValue JS_LoadModule(JSContext *ctx, const char *basename,
 
 static void js_script_boundary_checkpoint(JSRuntime *rt);
 
+static int js_call_dynamic_import_reject(JSContext *ctx,
+                                         JSValueConst reject,
+                                         JSValueConst reason)
+{
+    JSValue ret = JS_Call(ctx, reject, JS_UNDEFINED, 1, &reason);
+    if (JS_IsException(ret))
+        return -1;
+    JS_FreeValue(ctx, ret);
+    return 0;
+}
+
 static JSValue js_dynamic_import_job(JSContext *ctx,
                                      int argc, JSValueConst *argv)
 {
@@ -33501,13 +34767,14 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
     JSValue ret, err, token = JS_UNDEFINED;
     const char *basename = NULL, *filename = NULL;
 
-    if (!JS_IsString(basename_val)) {
+    if (JS_IsString(basename_val)) {
+        basename = JS_ToCString(ctx, basename_val);
+        if (!basename)
+            goto exception;
+    } else if (!JS_IsNull(basename_val) || !rt->dynamic_import) {
         JS_ThrowTypeError(ctx, "no function filename for import()");
         goto exception;
     }
-    basename = JS_ToCString(ctx, basename_val);
-    if (!basename)
-        goto exception;
     filename = JS_ToCString(ctx, specifier);
     if (!filename)
         goto exception;
@@ -33525,18 +34792,31 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
         }
         rt->dynamic_import(ctx, basename, filename, token, attributes,
                            rt->dynamic_import_opaque);
+        if (JS_HasException(ctx))
+            ret = JS_EXCEPTION;
+        else
+            ret = JS_UNDEFINED;
     } else {
         // fallback for legacy code
         JS_LoadModuleInternal(ctx, basename, filename, resolving_funcs,
                               attributes);
+        ret = JS_UNDEFINED;
     }
     JS_FreeCString(ctx, filename);
     JS_FreeCString(ctx, basename);
-    return JS_UNDEFINED;
+    return ret;
  exception:
     err = JS_GetException(ctx);
     ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
-    JS_FreeValue(ctx, ret); /* XXX: what to do if exception ? */
+    if (JS_IsException(ret)) {
+        JSValue reject_exception = JS_GetException(ctx);
+        JS_FreeValue(ctx, reject_exception);
+        JS_FreeValue(ctx, token);
+        JS_FreeCString(ctx, basename);
+        JS_FreeCString(ctx, filename);
+        return JS_Throw(ctx, err);
+    }
+    JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, err);
     JS_FreeValue(ctx, token);
     JS_FreeCString(ctx, basename);
@@ -33548,7 +34828,8 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
     JSAtom basename;
-    JSValue promise, resolving_funcs[2], basename_val, err, ret;
+    JSValue promise, resolving_funcs[2], basename_val;
+    JSValue err = JS_UNDEFINED;
     JSValue specifier_str = JS_UNDEFINED, attributes = JS_UNDEFINED;
     JSValue attributes_obj = JS_UNDEFINED;
     JSValue args[5];
@@ -33631,21 +34912,39 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
 
     /* cannot run JS_LoadModuleInternal synchronously because it would
        cause an unexpected recursion in js_evaluate_module() */
-    JS_EnqueueJob(ctx, js_dynamic_import_job, 5, vc(args));
+    if (JS_EnqueueJob(ctx, js_dynamic_import_job, countof(args), vc(args)) < 0)
+        goto exception;
 done:
     JS_FreeValue(ctx, basename_val);
     JS_FreeValue(ctx, resolving_funcs[0]);
     JS_FreeValue(ctx, resolving_funcs[1]);
     JS_FreeValue(ctx, specifier_str);
     JS_FreeValue(ctx, attributes);
+    if (JS_IsException(promise))
+        return JS_Throw(ctx, err);
+    JS_FreeValue(ctx, err);
     return promise;
  exception:
     JS_FreeValue(ctx, attributes_obj);
     err = JS_GetException(ctx);
-    ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
-    JS_FreeValue(ctx, ret);
-    JS_FreeValue(ctx, err);
+    if (js_call_dynamic_import_reject(ctx, resolving_funcs[1], err) < 0) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, promise);
+        promise = JS_EXCEPTION;
+    }
     goto done;
+}
+
+static int js_reject_dynamic_import(JSContext *ctx, JSValueConst token,
+                                    JSValueConst reason)
+{
+    JSValue reject = JS_GetProperty(ctx, token, JS_ATOM_reject);
+    int ret;
+    if (JS_IsException(reject))
+        return -1;
+    ret = js_call_dynamic_import_reject(ctx, reject, reason);
+    JS_FreeValue(ctx, reject);
+    return ret;
 }
 
 static JSValue js_finish_dynamic_import_job(JSContext *ctx,
@@ -33654,24 +34953,62 @@ static JSValue js_finish_dynamic_import_job(JSContext *ctx,
     JSValueConst token = argv[0];
     JSValueConst promise = argv[1];
     JSValueConst exception = argv[2];
-    JSValue ret, resolve, reject;
+    JSValue resolve = JS_UNDEFINED, reject = JS_UNDEFINED;
+    JSValue ret = JS_UNDEFINED, failure = JS_UNDEFINED;
+    bool fallback_rejection = false;
 
-    resolve = JS_GetProperty(ctx, token, JS_ATOM_resolve);
     reject = JS_GetProperty(ctx, token, JS_ATOM_reject);
+    if (JS_IsException(reject)) {
+        if (JS_IsException(promise)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return JS_Throw(ctx, js_dup(exception));
+        }
+        return JS_EXCEPTION;
+    }
     if (JS_IsException(promise)) {
         ret = JS_Call(ctx, reject, JS_UNDEFINED, 1, &exception);
+        if (JS_IsException(ret)) {
+            JSValue reject_exception = JS_GetException(ctx);
+            JS_FreeValue(ctx, reject);
+            JS_FreeValue(ctx, reject_exception);
+            return JS_Throw(ctx, js_dup(exception));
+        }
     } else {
-        ret = JS_PromiseThen(ctx, promise, resolve, reject);
+        resolve = JS_GetProperty(ctx, token, JS_ATOM_resolve);
+        if (JS_IsException(resolve)) {
+            failure = JS_GetException(ctx);
+            fallback_rejection = true;
+        } else {
+            ret = JS_PromiseThen(ctx, promise, resolve, reject);
+            if (JS_IsException(ret)) {
+                failure = JS_GetException(ctx);
+                fallback_rejection = true;
+            }
+        }
     }
+
+    JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, resolve);
+    if (!fallback_rejection) {
+        JS_FreeValue(ctx, reject);
+        return JS_UNDEFINED;
+    }
+
+    if (js_call_dynamic_import_reject(ctx, reject, failure) == 0) {
+        JS_FreeValue(ctx, reject);
+        JS_FreeValue(ctx, failure);
+        return JS_UNDEFINED;
+    }
     JS_FreeValue(ctx, reject);
-    return ret;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_Throw(ctx, failure);
 }
 
 int JS_FinishDynamicImport(JSContext *ctx, JSValue token, JSValue promise,
                            JSValue exception)
 {
     JSValue args[3];
+    JSValue failure = JS_UNDEFINED;
     int ret;
 
     args[0] = token;
@@ -33679,9 +35016,25 @@ int JS_FinishDynamicImport(JSContext *ctx, JSValue token, JSValue promise,
     args[2] = exception;
     ret = JS_EnqueueJob(ctx, js_finish_dynamic_import_job, countof(args),
                         vc(args));
+    if (ret < 0) {
+        failure = JS_GetException(ctx);
+        if (JS_IsException(promise)) {
+            JS_FreeValue(ctx, failure);
+            failure = js_dup(exception);
+        }
+        if (js_reject_dynamic_import(ctx, token, failure) == 0) {
+            ret = 0;
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
     JS_FreeValue(ctx, token);
     JS_FreeValue(ctx, promise);
     JS_FreeValue(ctx, exception);
+    if (ret < 0)
+        JS_Throw(ctx, failure);
+    else
+        JS_FreeValue(ctx, failure);
     return ret;
 }
 
@@ -35372,6 +36725,7 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
     cv->is_const = is_const;
     cv->is_lexical = is_lexical;
     cv->var_kind = var_kind;
+    cv->is_host = false;
     cv->var_idx = var_idx;
     cv->var_name = JS_DupAtom(ctx, var_name);
     return s->closure_var_count - 1;
@@ -36439,6 +37793,7 @@ static void set_closure_from_var(JSContext *ctx, JSClosureVar *cv,
     cv->is_const = vd->is_const;
     cv->is_lexical = vd->is_lexical;
     cv->var_kind = vd->var_kind;
+    cv->is_host = false;
     cv->var_idx = var_idx;
     cv->var_name = JS_DupAtom(ctx, vd->var_name);
 }
@@ -36480,6 +37835,7 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
             cv->is_const = false;
             cv->is_lexical = false;
             cv->var_kind = JS_VAR_NORMAL;
+            cv->is_host = false;
             cv->var_idx = i;
             cv->var_name = JS_DupAtom(ctx, vd->var_name);
         }
@@ -36508,6 +37864,7 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
         cv->is_const = cv0->is_const;
         cv->is_lexical = cv0->is_lexical;
         cv->var_kind = cv0->var_kind;
+        cv->is_host = false;
         cv->var_idx = i;
         cv->var_name = JS_DupAtom(ctx, cv0->var_name);
     }
@@ -38806,7 +40163,24 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
             return -1;
     }
 
-    /* resolve the variable names of the local exports */
+    for (i = 0; i < m->host_bindings_count; i++) {
+        JSModuleHostBinding *hb = &m->host_bindings[i];
+        idx = find_closure_var(ctx, fd, hb->name);
+        if (idx >= 0) {
+            hb->shadowed = true;
+            hb->var_idx = -1;
+            continue;
+        }
+        idx = add_closure_var(ctx, fd, JS_CLOSURE_MODULE_DECL, i,
+                              hb->name, false, true, JS_VAR_NORMAL);
+        if (idx < 0)
+            return -1;
+        fd->closure_var[idx].is_host = true;
+        hb->var_idx = idx;
+    }
+
+    /* Resolve local exports after host cells are appended, allowing a host
+       binding to be exported while preserving source shadowing. */
     for(i = 0; i < m->export_entries_count; i++) {
         me = &m->export_entries[i];
         if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
@@ -40029,13 +41403,78 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
     return JS_EvalFunctionInternal(ctx, fun_obj, ctx->global_obj, NULL, NULL);
 }
 
+int JS_EvalModuleSync(JSContext *ctx, JSValue module)
+{
+    JSModuleDef *module_def;
+    JSValue result;
+    JSPromiseStateEnum state;
+
+    if (JS_VALUE_GET_TAG(module) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx, module);
+        JS_ThrowTypeError(ctx, "module value expected");
+        return -1;
+    }
+    module_def = JS_VALUE_GET_PTR(module);
+    if (js_check_module_public(ctx, module_def) < 0) {
+        JS_FreeValue(ctx, module);
+        return -1;
+    }
+    if (module_def->eval_has_exception) {
+        JSValue error = js_dup(module_def->eval_exception);
+        JS_FreeValue(ctx, module);
+        JS_Throw(ctx, error);
+        return -1;
+    }
+    if (module_def->status == JS_MODULE_STATUS_EVALUATED) {
+        JS_FreeValue(ctx, module);
+        return 0;
+    }
+    if (js_resolve_module(ctx, module_def) < 0 ||
+        js_create_module_function(ctx, module_def) < 0 ||
+        js_link_module(ctx, module_def) < 0) {
+        JS_FreeValue(ctx, module);
+        return -1;
+    }
+    if (module_def->graph_async) {
+        JS_FreeValue(ctx, module);
+        JS_ThrowTypeError(ctx, "module graph contains top-level await");
+        return -1;
+    }
+    result = JS_EvalFunction(ctx, module);
+    if (JS_IsException(result))
+        return -1;
+    state = JS_PromiseState(ctx, result);
+    if (state == JS_PROMISE_FULFILLED) {
+        JS_FreeValue(ctx, result);
+        return 0;
+    }
+    if (state == JS_PROMISE_REJECTED) {
+        JSValue error = JS_PromiseResult(ctx, result);
+        js_promise_set_handled(ctx, result);
+        JS_FreeValue(ctx, result);
+        JS_Throw(ctx, error);
+        return -1;
+    }
+    JS_FreeValue(ctx, result);
+    JS_ThrowTypeError(ctx, "module evaluation is asynchronous");
+    return -1;
+}
+
 #ifndef QJS_DISABLE_PARSER
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
-static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
-                                 const char *input, size_t input_len,
-                                 const char *filename, int line, int flags, int scope_idx)
+static JSValue js_eval_internal_with_host_bindings(JSContext *ctx,
+                                                  JSValueConst this_obj,
+                                                  const char *input,
+                                                  size_t input_len,
+                                                  const char *filename,
+                                                  int line, int flags,
+                                                  int scope_idx,
+                                                  const char *const *host_names,
+                                                  size_t host_name_count,
+                                                  bool deferred,
+                                                  JSModuleTransaction *transaction)
 {
     JSParseState s1, *s = &s1;
     int err, eval_type;
@@ -40071,9 +41510,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             JSAtom module_name = JS_NewAtom(ctx, filename);
             if (module_name == JS_ATOM_NULL)
                 return JS_EXCEPTION;
-            m = js_new_module_def(ctx, module_name);
+            m = js_new_module_def(ctx, module_name, transaction);
             if (!m)
                 return JS_EXCEPTION;
+            m->deferred = deferred && !transaction;
             is_strict_mode = true;
         }
     }
@@ -40109,6 +41549,41 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     s->is_module = (m != NULL);
     s->allow_html_comments = !s->is_module;
 
+    if (m && host_name_count) {
+        size_t host_index;
+        for (host_index = 0; host_index < host_name_count; host_index++) {
+            JSParseState host_state;
+            JSModuleHostBinding *hb;
+            bool valid;
+            const char *host_name = host_names[host_index];
+            if (js_module_add_host_binding(ctx, m, host_name) < 0)
+                goto fail;
+            hb = &m->host_bindings[m->host_bindings_count - 1];
+            js_parse_init(ctx, &host_state, host_name, strlen(host_name),
+                           "<module-host-binding>", 1);
+            host_state.cur_func = fd;
+            host_state.is_module = true;
+            if (next_token(&host_state) < 0) {
+                free_token(&host_state, &host_state.token);
+                goto fail;
+            }
+            valid = host_state.token.val == TOK_IDENT &&
+                    !host_state.token.u.ident.is_reserved &&
+                    host_state.token.u.ident.atom == hb->name &&
+                    hb->name != JS_ATOM_eval && hb->name != JS_ATOM_arguments;
+            if (valid && next_token(&host_state) < 0) {
+                free_token(&host_state, &host_state.token);
+                goto fail;
+            }
+            valid = valid && host_state.token.val == TOK_EOF;
+            free_token(&host_state, &host_state.token);
+            if (!valid) {
+                JS_ThrowSyntaxError(ctx, "invalid module host binding name");
+                goto fail;
+            }
+        }
+    }
+
     push_scope(s); /* body scope */
     fd->body_scope = fd->scope_level;
 
@@ -40127,10 +41602,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
-    /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
-        if (js_resolve_module(ctx, m) < 0)
+        if (!deferred && !transaction && js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
@@ -40150,6 +41624,17 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m && JS_IsUndefined(m->func_obj))
         js_free_module_def(ctx, m);
     return JS_EXCEPTION;
+}
+
+static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+                                 const char *input, size_t input_len,
+                                 const char *filename, int line,
+                                 int flags, int scope_idx)
+{
+    return js_eval_internal_with_host_bindings(ctx, this_obj, input,
+                                              input_len, filename, line,
+                                              flags, scope_idx, NULL, 0, false,
+                                              NULL);
 }
 
 #endif // QJS_DISABLE_PARSER
@@ -40240,6 +41725,84 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, &options);
 }
 
+JSValue JS_EvalModuleDeferred(JSContext *ctx, const char *input,
+                              size_t input_len, const char *filename,
+                              const char *const *host_names,
+                              size_t host_name_count)
+{
+#ifndef QJS_DISABLE_PARSER
+    if (!ctx->eval_internal)
+        return JS_ThrowTypeError(ctx, "eval is not supported");
+    if (!input || (host_name_count && !host_names))
+        return JS_ThrowTypeError(ctx, "invalid deferred module arguments");
+    if (host_name_count > JS_MAX_LOCAL_VARS)
+        return JS_ThrowRangeError(ctx, "too many module host bindings");
+    if (!ctx->rt->current_stack_frame) {
+        JS_FreeValueRT(ctx->rt, ctx->error_back_trace);
+        ctx->error_back_trace = JS_UNDEFINED;
+    }
+    return js_eval_internal_with_host_bindings(
+        ctx, ctx->global_obj, input, input_len,
+        filename ? filename : "<unnamed>", 1,
+        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY, -1,
+        host_names, host_name_count, true, NULL);
+#else
+    return JS_ThrowTypeError(ctx, "eval is not supported");
+#endif
+}
+
+JSValue JS_EvalModuleStaged(JSContext *ctx,
+                            JSModuleTransaction *transaction,
+                            const char *input, size_t input_len,
+                            const char *filename,
+                            const char *const *host_names,
+                            size_t host_name_count)
+{
+#ifndef QJS_DISABLE_PARSER
+    JSValue module;
+#endif
+
+    if (js_enter_module_transaction(ctx, transaction) < 0)
+        return JS_EXCEPTION;
+#ifndef QJS_DISABLE_PARSER
+    if (!ctx->eval_internal) {
+        JS_ThrowTypeError(ctx, "eval is not supported");
+        goto fail;
+    }
+    if (!input || (host_name_count && !host_names)) {
+        JS_ThrowTypeError(ctx, "invalid staged module arguments");
+        goto fail;
+    }
+    if (host_name_count > JS_MAX_LOCAL_VARS) {
+        JS_ThrowRangeError(ctx, "too many module host bindings");
+        goto fail;
+    }
+    if (!ctx->rt->current_stack_frame) {
+        JS_FreeValueRT(ctx->rt, ctx->error_back_trace);
+        ctx->error_back_trace = JS_UNDEFINED;
+    }
+    module = js_eval_internal_with_host_bindings(
+        ctx, ctx->global_obj, input, input_len,
+        filename ? filename : "<unnamed>", 1,
+        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY, -1,
+        host_names, host_name_count, false, transaction);
+    if (transaction->release_pending && !JS_IsException(module)) {
+        JS_FreeValue(ctx, module);
+        module = JS_ThrowTypeError(ctx,
+                                   "module transaction was released during compilation");
+    }
+    if (JS_IsException(module))
+        goto fail;
+    js_leave_module_transaction(transaction);
+    return module;
+#else
+    JS_ThrowTypeError(ctx, "eval is not supported");
+#endif
+ fail:
+    js_fail_module_transaction(ctx, transaction);
+    return JS_EXCEPTION;
+}
+
 JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len, JSEvalOptions *options)
 {
     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, options);
@@ -40249,7 +41812,7 @@ int JS_ResolveModule(JSContext *ctx, JSValueConst obj)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
         JSModuleDef *m = JS_VALUE_GET_PTR(obj);
-        if (js_check_module_owner(ctx, m) < 0)
+        if (js_check_module_public(ctx, m) < 0)
             return -1;
         if (js_resolve_module(ctx, m) < 0) {
             return -1;
@@ -40393,7 +41956,7 @@ typedef enum BCTagEnum {
     BC_TAG_ARRAY_BUFFER_TRANSFER,
 } BCTagEnum;
 
-#define BC_VERSION 29
+#define BC_VERSION 31
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -40403,6 +41966,7 @@ typedef struct BCWriterState {
     bool allow_reference;
     bool allow_source;
     bool allow_debug;
+    bool raw_debug;
     bool allow_transfer;
     JSAutoTransferTab *transfer_tab;
     uint32_t first_atom;
@@ -40738,6 +42302,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         bc_set_flags(&flags, &idx, cv->is_const, 1);
         bc_set_flags(&flags, &idx, cv->is_lexical, 1);
         bc_set_flags(&flags, &idx, cv->var_kind, 4);
+        bc_set_flags(&flags, &idx, cv->is_host, 1);
         assert(idx <= 16);
         bc_put_leb128(s, flags);
     }
@@ -40758,7 +42323,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         int pc2line_out_len = b->pc2line_len;
         uint8_t *remapped_buf = NULL;
 
-        if (s->ctx->rt->backtrace_hook) {
+        if (!s->raw_debug && s->ctx->rt->backtrace_hook) {
             int count;
             PC2LineState *states = decode_pc2line_full(s->ctx, b, &count);
             if (!states) {
@@ -40821,6 +42386,54 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     return -1;
 }
 
+static int JS_WriteModuleAttributes(BCWriterState *s, JSValueConst attributes)
+{
+    JSObject *object;
+    JSShape *shape;
+    JSShapeProperty *property;
+    JSValue value;
+    uint32_t property_index, property_count = 0;
+
+    if (JS_IsUndefined(attributes)) {
+        bc_put_leb128(s, 0);
+        return 0;
+    }
+    if (!JS_IsObject(attributes))
+        goto invalid;
+    object = JS_VALUE_GET_OBJ(attributes);
+    if (object->class_id != JS_CLASS_OBJECT || object->is_exotic)
+        goto invalid;
+    shape = object->shape;
+    for (property_index = 0, property = get_shape_prop(shape);
+         property_index < shape->prop_count; property_index++, property++) {
+        if (property->atom == JS_ATOM_NULL)
+            continue;
+        if ((property->flags & JS_PROP_TMASK) ||
+            !(property->flags & JS_PROP_ENUMERABLE) ||
+            JS_AtomGetKind(s->ctx, property->atom) != JS_ATOM_KIND_STRING ||
+            !JS_IsString(object->prop[property_index].u.value))
+            goto invalid;
+        property_count++;
+    }
+    bc_put_leb128(s, property_count + 1);
+    for (property_index = 0, property = get_shape_prop(shape);
+         property_index < shape->prop_count; property_index++, property++) {
+        if (property->atom == JS_ATOM_NULL)
+            continue;
+        if (bc_put_atom(s, property->atom))
+            return -1;
+        value = JS_ToString(s->ctx, object->prop[property_index].u.value);
+        if (JS_IsException(value))
+            return -1;
+        JS_WriteString(s, JS_VALUE_GET_STRING(value));
+        JS_FreeValue(s->ctx, value);
+    }
+    return 0;
+ invalid:
+    JS_ThrowTypeError(s->ctx, "invalid module import attributes");
+    return -1;
+}
+
 static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
 {
     JSModuleDef *m = JS_VALUE_GET_PTR(obj);
@@ -40849,6 +42462,8 @@ static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         bc_put_atom(s, rme->module_name);
+        if (JS_WriteModuleAttributes(s, rme->attributes))
+            goto fail;
     }
 
     bc_put_leb128(s, m->export_entries_count);
@@ -40879,6 +42494,12 @@ static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
     }
 
     bc_put_u8(s, m->has_tla);
+    bc_put_leb128(s, m->host_bindings_count);
+    for (i = 0; i < m->host_bindings_count; i++) {
+        JSModuleHostBinding *hb = &m->host_bindings[i];
+        bc_put_atom(s, hb->name);
+        bc_put_u8(s, hb->shadowed);
+    }
 
     if (JS_WriteObjectRec(s, m->func_obj))
         goto fail;
@@ -41403,6 +43024,7 @@ static uint8_t *JS_WriteObjectInternal(JSContext *ctx, size_t *psize,
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
     s->allow_debug = ((flags & JS_WRITE_OBJ_STRIP_DEBUG) == 0);
+    s->raw_debug = ((flags & JS_WRITE_OBJ_RAW_DEBUG) != 0);
     s->allow_transfer = ((flags & JS_WRITE_OBJ_STRUCTURED_CLONE) != 0);
     s->transfer_tab = transfer_tab;
     /* XXX: could use a different version when bytecode is included */
@@ -41484,6 +43106,9 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 
 typedef struct BCReaderState {
     JSContext *ctx;
+    JSModuleTransaction *module_transaction;
+    JSAtom expected_module_name;
+    int module_read_count;
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
     uint32_t idx_to_atom_count;
@@ -41493,6 +43118,7 @@ typedef struct BCReaderState {
     bool allow_bytecode;
     bool allow_reference;
     bool allow_transfer;
+    bool deferred_module;
     JSAutoTransferTab *transfer_tab;
     /* object references */
     JSObject **objects;
@@ -42004,6 +43630,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
             cv->is_const = bc_get_flags(flags, &idx, 1);
             cv->is_lexical = bc_get_flags(flags, &idx, 1);
             cv->var_kind = bc_get_flags(flags, &idx, 4);
+            cv->is_host = bc_get_flags(flags, &idx, 1);
 #ifdef ENABLE_DUMPS // JS_DUMP_READ_OBJECT
             if (check_dump_flag(s->ctx->rt, JS_DUMP_READ_OBJECT)) {
                 bc_read_trace(s, "%3d  %d:%d%c%c %3d  ",
@@ -42079,6 +43706,10 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "}\n");
 
  nodebug:
+    if (s->module_transaction && b->filename != s->expected_module_name) {
+        JS_ThrowTypeError(ctx, "staged bytecode filename mismatch");
+        goto fail;
+    }
     b->realm = JS_DupContext(ctx);
     return obj;
 
@@ -42088,16 +43719,70 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     return JS_EXCEPTION;
 }
 
+static JSValue JS_ReadModuleAttributes(BCReaderState *s)
+{
+    JSContext *ctx = s->ctx;
+    JSValue attributes;
+    uint32_t property_count, property_index;
+
+    if (bc_get_leb128(s, &property_count))
+        return JS_EXCEPTION;
+    if (property_count == 0)
+        return JS_UNDEFINED;
+    property_count--;
+    attributes = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(attributes))
+        return JS_EXCEPTION;
+    for (property_index = 0; property_index < property_count; property_index++) {
+        JSAtom name;
+        JSString *value;
+        int result;
+
+        if (bc_get_atom(s, &name))
+            goto fail;
+        if (name == JS_ATOM_NULL ||
+            JS_AtomGetKind(ctx, name) != JS_ATOM_KIND_STRING ||
+            find_own_property1(JS_VALUE_GET_OBJ(attributes), name)) {
+            JS_FreeAtom(ctx, name);
+            JS_ThrowSyntaxError(ctx, "invalid module import attributes");
+            goto fail;
+        }
+        value = JS_ReadString(s);
+        if (!value) {
+            JS_FreeAtom(ctx, name);
+            goto fail;
+        }
+        result = JS_DefinePropertyValue(ctx, attributes, name,
+                                        JS_MKPTR(JS_TAG_STRING, value),
+                                        JS_PROP_C_W_E);
+        JS_FreeAtom(ctx, name);
+        if (result < 0)
+            goto fail;
+    }
+    return attributes;
+ fail:
+    JS_FreeValue(ctx, attributes);
+    return JS_EXCEPTION;
+}
+
 static JSValue JS_ReadModule(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
     JSModuleDef *m = NULL;
     JSAtom module_name;
-    int i;
+    int i, host_count, entry_count;
     uint8_t v8;
+    bool module_may_be_referenced = false;
 
+    if (s->module_transaction && s->module_read_count++ != 0)
+        return JS_ThrowSyntaxError(ctx, "staged bytecode must contain one module");
     if (bc_get_atom(s, &module_name))
         goto fail;
+    if (s->module_transaction && module_name != s->expected_module_name) {
+        JS_FreeAtom(ctx, module_name);
+        JS_ThrowTypeError(ctx, "staged bytecode module identity mismatch");
+        goto fail;
+    }
 #ifdef ENABLE_DUMPS // JS_DUMP_READ_OBJECT
     if (check_dump_flag(s->ctx->rt, JS_DUMP_READ_OBJECT)) {
         bc_read_trace(s, "name: ");
@@ -42105,31 +43790,39 @@ static JSValue JS_ReadModule(BCReaderState *s)
         printf("\n");
     }
 #endif
-    m = js_new_module_def(ctx, module_name);
+    m = js_new_module_def(ctx, module_name, s->module_transaction);
     if (!m)
         goto fail;
-    if (bc_get_leb128_int(s, &m->req_module_entries_count))
+    m->deferred = s->deferred_module && !s->module_transaction;
+    if (bc_get_leb128_int(s, &entry_count))
         goto fail;
-    if (m->req_module_entries_count != 0) {
-        m->req_module_entries_size = m->req_module_entries_count;
-        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
+    if (entry_count != 0) {
+        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * entry_count);
         if (!m->req_module_entries)
             goto fail;
+        m->req_module_entries_count = entry_count;
+        m->req_module_entries_size = entry_count;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
+            rme->attributes = JS_ReadModuleAttributes(s);
+            if (JS_IsException(rme->attributes)) {
+                rme->attributes = JS_UNDEFINED;
+                goto fail;
+            }
         }
     }
 
-    if (bc_get_leb128_int(s, &m->export_entries_count))
+    if (bc_get_leb128_int(s, &entry_count))
         goto fail;
-    if (m->export_entries_count != 0) {
-        m->export_entries_size = m->export_entries_count;
-        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * m->export_entries_size);
+    if (entry_count != 0) {
+        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * entry_count);
         if (!m->export_entries)
             goto fail;
+        m->export_entries_count = entry_count;
+        m->export_entries_size = entry_count;
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
             if (bc_get_u8(s, &v8))
@@ -42149,13 +43842,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->star_export_entries_count))
+    if (bc_get_leb128_int(s, &entry_count))
         goto fail;
-    if (m->star_export_entries_count != 0) {
-        m->star_export_entries_size = m->star_export_entries_count;
-        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * m->star_export_entries_size);
+    if (entry_count != 0) {
+        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * entry_count);
         if (!m->star_export_entries)
             goto fail;
+        m->star_export_entries_count = entry_count;
+        m->star_export_entries_size = entry_count;
         for(i = 0; i < m->star_export_entries_count; i++) {
             JSStarExportEntry *se = &m->star_export_entries[i];
             if (bc_get_leb128_int(s, &se->req_module_idx))
@@ -42163,13 +43857,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->import_entries_count))
+    if (bc_get_leb128_int(s, &entry_count))
         goto fail;
-    if (m->import_entries_count != 0) {
-        m->import_entries_size = m->import_entries_count;
-        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * m->import_entries_size);
+    if (entry_count != 0) {
+        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * entry_count);
         if (!m->import_entries)
             goto fail;
+        m->import_entries_count = entry_count;
+        m->import_entries_size = entry_count;
         for(i = 0; i < m->import_entries_count; i++) {
             JSImportEntry *mi = &m->import_entries[i];
             if (bc_get_leb128_int(s, &mi->var_idx))
@@ -42185,9 +43880,79 @@ static JSValue JS_ReadModule(BCReaderState *s)
         goto fail;
     m->has_tla = (v8 != 0);
 
+    if (bc_get_leb128_int(s, &host_count))
+        goto fail;
+    if (host_count < 0 || host_count > JS_MAX_LOCAL_VARS) {
+        JS_ThrowSyntaxError(ctx, "too many module host bindings");
+        goto fail;
+    }
+    if (host_count && !s->deferred_module && !s->module_transaction) {
+        JS_ThrowTypeError(ctx,
+                          "module host bindings require deferred bytecode loading");
+        goto fail;
+    }
+    if (host_count) {
+        m->host_bindings = js_mallocz(ctx, sizeof(m->host_bindings[0]) * host_count);
+        if (!m->host_bindings)
+            goto fail;
+        m->host_bindings_size = host_count;
+        for (i = 0; i < host_count; i++) {
+            m->host_bindings[i].value = JS_UNINITIALIZED;
+            m->host_bindings[i].var_idx = -1;
+        }
+        m->host_bindings_count = host_count;
+        for (i = 0; i < host_count; i++) {
+            JSModuleHostBinding *hb = &m->host_bindings[i];
+            int previous_index;
+            if (bc_get_atom(s, &hb->name) || bc_get_u8(s, &v8))
+                goto fail;
+            if (hb->name == JS_ATOM_NULL || v8 > 1) {
+                JS_ThrowSyntaxError(ctx, "invalid module host binding metadata");
+                goto fail;
+            }
+            hb->shadowed = (v8 != 0);
+            for (previous_index = 0; previous_index < i; previous_index++) {
+                if (m->host_bindings[previous_index].name == hb->name) {
+                    JS_ThrowSyntaxError(ctx, "duplicate module host binding metadata");
+                    goto fail;
+                }
+            }
+        }
+    }
+
+    /* Reading the function's constant pool can recursively decode modules.
+       Their loaders may resolve back to this already-registered module. */
+    module_may_be_referenced = true;
     m->func_obj = JS_ReadObjectRec(s);
     if (JS_IsException(m->func_obj))
         goto fail;
+    if (JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_FUNCTION_BYTECODE) {
+        JS_ThrowSyntaxError(ctx, "module bytecode expected");
+        goto fail;
+    }
+    {
+        JSFunctionBytecode *b = JS_VALUE_GET_PTR(m->func_obj);
+        for (i = 0; i < b->closure_var_count; i++) {
+            JSClosureVar *cv = &b->closure_var[i];
+            JSModuleHostBinding *hb;
+            if (!cv->is_host)
+                continue;
+            if (cv->var_idx >= host_count) {
+                JS_ThrowSyntaxError(ctx, "invalid module host binding metadata");
+                goto fail;
+            }
+            hb = &m->host_bindings[cv->var_idx];
+            if (hb->var_idx != -1) {
+                JS_ThrowSyntaxError(ctx, "duplicate module host binding cell");
+                goto fail;
+            }
+            hb->var_idx = i;
+        }
+        if (js_check_module_host_bindings(ctx, m, b) < 0)
+            goto fail;
+    }
+    if (s->deferred_module || s->module_transaction)
+        return JS_NewModuleValue(ctx, m);
 
     /* Do not invoke host loaders while the bytecode module is only partially
        initialized: a re-entrant loader can observe modules it returns and a
@@ -42196,18 +43961,19 @@ static JSValue JS_ReadModule(BCReaderState *s)
        bytecode loading exposed before returning to the embedding. */
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
+        m->host_bindings_sealed = true;
+        module_may_be_referenced = true;
         rme->module = js_host_resolve_imported_module_atom(
-            ctx, m->module_name, rme->module_name, rme->attributes);
+            ctx, m->module_name, rme->module_name, rme->attributes, 0);
         if (!rme->module)
             goto fail;
     }
     return JS_NewModuleValue(ctx, m);
  fail:
     if (m) {
-        /* A complete bytecode module may have been published while resolving
-           its dependencies. Preserve it as an unresolved tombstone for the
-           same reason as a source module whose resolution failed. */
-        if (JS_IsUndefined(m->func_obj))
+        /* Nested bytecode modules or dependency loaders may have cached this
+           module pointer. Keep the definition as a tombstone after that point. */
+        if (!module_may_be_referenced)
             js_free_module_def(ctx, m);
     }
     return JS_EXCEPTION;
@@ -42783,16 +44549,26 @@ static void bc_reader_free(BCReaderState *s)
 static JSValue JS_ReadObjectInternal(JSContext *ctx, const uint8_t *buf,
                                      size_t buf_len, int flags,
                                      JSSABTab *psab_tab,
-                                     JSAutoTransferTab *transfer_tab)
+                                     JSAutoTransferTab *transfer_tab,
+                                     JSModuleTransaction *transaction,
+                                     JSAtom expected_module_name)
 {
     BCReaderState ss, *s = &ss;
     JSValue obj;
+
+    if ((flags & JS_READ_OBJ_DEFERRED_MODULE) &&
+        (!(flags & JS_READ_OBJ_BYTECODE) ||
+         (flags & JS_READ_OBJ_STRUCTURED_CLONE)))
+        return JS_ThrowTypeError(ctx,
+                                 "deferred module loading requires bytecode and cannot use structured-clone flags");
 
     ctx->binary_object_count += 1;
     ctx->binary_object_size += buf_len;
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
+    s->module_transaction = transaction;
+    s->expected_module_name = expected_module_name;
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
     s->ptr = buf;
@@ -42800,6 +44576,7 @@ static JSValue JS_ReadObjectInternal(JSContext *ctx, const uint8_t *buf,
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
     s->allow_transfer = ((flags & JS_READ_OBJ_STRUCTURED_CLONE) != 0);
+    s->deferred_module = ((flags & JS_READ_OBJ_DEFERRED_MODULE) != 0);
     s->transfer_tab = transfer_tab;
     if (s->allow_bytecode)
         s->first_atom = JS_ATOM_END;
@@ -42807,8 +44584,18 @@ static JSValue JS_ReadObjectInternal(JSContext *ctx, const uint8_t *buf,
         s->first_atom = 1;
     if (JS_ReadObjectAtoms(s)) {
         obj = JS_EXCEPTION;
+    } else if (transaction &&
+               (s->ptr == s->buf_end || *s->ptr != BC_TAG_MODULE)) {
+        obj = JS_ThrowSyntaxError(ctx, "staged bytecode must contain one module");
     } else {
         obj = JS_ReadObjectRec(s);
+        if (transaction && !JS_IsException(obj) &&
+            (JS_VALUE_GET_TAG(obj) != JS_TAG_MODULE ||
+             s->module_read_count != 1 || s->ptr != s->buf_end)) {
+            JS_FreeValue(ctx, obj);
+            obj = JS_ThrowSyntaxError(ctx,
+                                      "staged bytecode must contain one complete module");
+        }
     }
     if (psab_tab) {
         psab_tab->tab = s->sab_tab;
@@ -42823,7 +44610,8 @@ static JSValue JS_ReadObjectInternal(JSContext *ctx, const uint8_t *buf,
 JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                        int flags, JSSABTab *psab_tab)
 {
-    return JS_ReadObjectInternal(ctx, buf, buf_len, flags, psab_tab, NULL);
+    return JS_ReadObjectInternal(ctx, buf, buf_len, flags, psab_tab, NULL,
+                                 NULL, JS_ATOM_NULL);
 }
 
 JSValue JS_ReadObject3(JSContext *ctx, const uint8_t *buf, size_t buf_len,
@@ -42833,7 +44621,7 @@ JSValue JS_ReadObject3(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     if (!(flags & JS_READ_OBJ_STRUCTURED_CLONE))
         return JS_ThrowTypeError(ctx,
                                  "JS_ReadObject3 requires structured-clone flags");
-    if (flags & JS_READ_OBJ_BYTECODE)
+    if (flags & (JS_READ_OBJ_BYTECODE | JS_READ_OBJ_DEFERRED_MODULE))
         return JS_ThrowTypeError(ctx,
                                  "structured clone cannot contain bytecode");
     if (transfer_tab && transfer_tab->len != 0 && !transfer_tab->tab)
@@ -42842,13 +44630,79 @@ JSValue JS_ReadObject3(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         return JS_ThrowTypeError(ctx,
                                  "ArrayBuffer transfer table is not committed");
     return JS_ReadObjectInternal(ctx, buf, buf_len, flags, psab_tab,
-                                 transfer_tab);
+                                 transfer_tab, NULL, JS_ATOM_NULL);
 }
 
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                       int flags)
 {
     return JS_ReadObject2(ctx, buf, buf_len, flags, NULL);
+}
+
+JSValue JS_ReadModuleStaged(JSContext *ctx,
+                            JSModuleTransaction *transaction,
+                            const uint8_t *buf, size_t buf_len,
+                            const char *filename,
+                            const char *const *host_names,
+                            size_t host_name_count)
+{
+    JSValue module = JS_EXCEPTION;
+    JSModuleDef *module_def;
+    JSAtom expected_name = JS_ATOM_NULL;
+    size_t host_index;
+
+    if (js_enter_module_transaction(ctx, transaction) < 0)
+        return JS_EXCEPTION;
+    if (!buf || !filename || (host_name_count && !host_names)) {
+        JS_ThrowTypeError(ctx, "invalid staged bytecode arguments");
+        goto fail;
+    }
+    if (host_name_count > JS_MAX_LOCAL_VARS) {
+        JS_ThrowRangeError(ctx, "too many module host bindings");
+        goto fail;
+    }
+    expected_name = JS_NewAtom(ctx, filename);
+    if (expected_name == JS_ATOM_NULL)
+        goto fail;
+    module = JS_ReadObjectInternal(ctx, buf, buf_len,
+                                   JS_READ_OBJ_BYTECODE | JS_READ_OBJ_REFERENCE,
+                                   NULL, NULL, transaction, expected_name);
+    JS_FreeAtom(ctx, expected_name);
+    expected_name = JS_ATOM_NULL;
+    if (JS_IsException(module))
+        goto fail;
+    module_def = JS_VALUE_GET_PTR(module);
+    if ((size_t)module_def->host_bindings_count != host_name_count) {
+        JS_ThrowTypeError(ctx, "staged bytecode host binding schema mismatch");
+        goto fail;
+    }
+    for (host_index = 0; host_index < host_name_count; host_index++) {
+        if (!host_names[host_index]) {
+            JS_ThrowTypeError(ctx, "invalid module host binding name");
+            goto fail;
+        }
+        expected_name = JS_NewAtom(ctx, host_names[host_index]);
+        if (expected_name == JS_ATOM_NULL)
+            goto fail;
+        if (module_def->host_bindings[host_index].name != expected_name) {
+            JS_ThrowTypeError(ctx, "staged bytecode host binding schema mismatch");
+            goto fail;
+        }
+        JS_FreeAtom(ctx, expected_name);
+        expected_name = JS_ATOM_NULL;
+    }
+    if (transaction->release_pending) {
+        JS_ThrowTypeError(ctx,
+                          "module transaction was released during restoration");
+        goto fail;
+    }
+    js_leave_module_transaction(transaction);
+    return module;
+ fail:
+    JS_FreeAtom(ctx, expected_name);
+    JS_FreeValue(ctx, module);
+    js_fail_module_transaction(ctx, transaction);
+    return JS_EXCEPTION;
 }
 
 /*******************************************************************/

@@ -1198,6 +1198,17 @@ JS_EXTERN bool JS_DetectModule(const char *input, size_t input_len);
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 JS_EXTERN JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
                           const char *filename, int eval_flags);
+/* Compile a source module without resolving its dependencies.  The returned
+ * module remains unlinked until JS_ResolveModule() is called.  Host binding
+ * names are compiled as per-module mutable lexical bindings.  Initialize
+ * them before the first resolution or evaluation; that boundary seals host
+ * initialization even when resolution fails.  Source declarations shadow
+ * host names.  Uninitialized host bindings retain normal lexical TDZ. */
+JS_EXTERN JSValue JS_EvalModuleDeferred(JSContext *ctx, const char *input,
+                                        size_t input_len,
+                                        const char *filename,
+                                        const char *const *host_names,
+                                        size_t host_name_count);
 JS_EXTERN JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len,
                            JSEvalOptions *options);
 JS_EXTERN JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -1391,6 +1402,18 @@ typedef int JSBuildBacktraceHook(JSContext* ctx, const char* name, int* line, in
 JS_EXTERN void JS_SetBacktraceHook(JSRuntime* rt, JSBuildBacktraceHook* hook, void* opaque);
 
 typedef struct JSModuleDef JSModuleDef;
+typedef struct JSModuleTransaction JSModuleTransaction;
+
+typedef enum JSModuleStateEnum {
+    JS_MODULE_STATE_UNLINKED,
+    JS_MODULE_STATE_LINKING,
+    JS_MODULE_STATE_LINKED,
+    JS_MODULE_STATE_EVALUATING,
+    JS_MODULE_STATE_EVALUATING_ASYNC,
+    JS_MODULE_STATE_EVALUATED,
+    JS_MODULE_STATE_FAILED,
+    JS_MODULE_STATE_DISPOSED,
+} JSModuleStateEnum;
 
 /* return the module specifier (allocated with js_malloc()) or NULL if
    exception */
@@ -1402,6 +1425,11 @@ typedef char *JSModuleNormalizeFunc2(JSContext *ctx,
                                      const char *module_name,
                                      JSValueConst attributes,
                                      void *opaque);
+typedef char *JSModuleNormalizeFunc3(JSContext *ctx,
+                                     const char *module_base_name,
+                                     const char *module_name,
+                                     JSValueConst attributes,
+                                     int operation, void *opaque);
 typedef JSModuleDef *JSModuleLoaderFunc(JSContext *ctx,
                                         const char *module_name, void *opaque);
 
@@ -1427,6 +1455,7 @@ typedef JSModuleDef *JSModuleLoaderFunc(JSContext *ctx,
 //
 // Ownership of |token| passes to JSDynamicImportFunc. If you need to hold
 // on to |basename|, |filename| or |attributes|, strdup or JS_DupValue them.
+// |basename| is NULL when the calling code has no source name.
 //
 // You must *always* call JS_FinishDynamicImport(), even on error, otherwise
 // the resources associated with |token| leak.
@@ -1462,6 +1491,8 @@ JS_EXTERN void JS_SetDynamicImportFunc(JSRuntime *rt, JSDynamicImportFunc *func,
 /* Set an attributes-aware module normalizer. Call after JS_SetModuleLoaderFunc2. */
 JS_EXTERN void JS_SetModuleNormalizeFunc2(JSRuntime *rt,
                                           JSModuleNormalizeFunc2 *module_normalize);
+JS_EXTERN void JS_SetModuleNormalizeFunc3(JSRuntime *rt,
+                                          JSModuleNormalizeFunc3 *module_normalize);
 
 // pass promise=JS_EXCEPTION and exception=<something> if an exception
 // occurred during module loading; pass exception=JS_UNDEFINED otherwise
@@ -1470,8 +1501,12 @@ JS_EXTERN int JS_FinishDynamicImport(JSContext *ctx, JSValue token,
 
 /* return the import.meta object of a module */
 JS_EXTERN JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
+JS_EXTERN int JS_IsModuleImportMetaInitialized(JSContext *ctx, JSModuleDef *m);
+JS_EXTERN int JS_MarkModuleImportMetaInitialized(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
+JS_EXTERN JSModuleStateEnum JS_GetModuleState(JSContext *ctx, JSModuleDef *m);
+JS_EXTERN int JS_IsModuleStaged(JSContext *ctx, JSModuleDef *m);
 
 /* associate a JSValue to a C module */
 JS_EXTERN int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val);
@@ -1518,6 +1553,7 @@ typedef struct JSAutoTransferTab {
 #define JS_WRITE_OBJ_STRIP_SOURCE  (1 << 4) /* do not write source code information */
 #define JS_WRITE_OBJ_STRIP_DEBUG   (1 << 5) /* do not write debug information */
 #define JS_WRITE_OBJ_STRUCTURED_CLONE (1 << 6) /* reject executable/symbol values */
+#define JS_WRITE_OBJ_RAW_DEBUG (1 << 7)
 JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj, int flags);
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
@@ -1540,6 +1576,11 @@ JS_EXTERN void JS_ReleaseAutoTransferTab(JSAutoTransferTab *transfer_tab);
 #define JS_READ_OBJ_SAB       (1 << 2) /* allow SharedArrayBuffer */
 #define JS_READ_OBJ_REFERENCE (1 << 3) /* allow object references */
 #define JS_READ_OBJ_STRUCTURED_CLONE (1 << 6)
+/* Requires JS_READ_OBJ_BYTECODE and forbids JS_READ_OBJ_STRUCTURED_CLONE.
+   Read modules without invoking the host module loader; dependencies remain
+   unresolved until JS_ResolveModule() is called.  Serialized host bindings
+   contain names only and must be initialized anew. */
+#define JS_READ_OBJ_DEFERRED_MODULE (1 << 7)
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
@@ -1553,6 +1594,57 @@ JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
 /* load the dependencies of the module 'obj'. Useful when JS_ReadObject()
    returns a module. */
 JS_EXTERN int JS_ResolveModule(JSContext *ctx, JSValueConst obj);
+/* Set a deferred module's lexical host binding before resolution/evaluation.
+   The value is consumed on every return path.  A source-shadowed name is a
+   successful no-op; an unknown name is an error. */
+JS_EXTERN int JS_SetModuleHostBinding(JSContext *ctx, JSValueConst module,
+                                      const char *name, JSValue val);
+JS_EXTERN JSModuleTransaction *JS_NewModuleTransaction(JSContext *ctx);
+JS_EXTERN void JS_FreeModuleTransaction(JSRuntime *rt,
+                                        JSModuleTransaction *transaction);
+JS_EXTERN JSValue JS_EvalModuleStaged(JSContext *ctx,
+                                      JSModuleTransaction *transaction,
+                                      const char *input, size_t input_len,
+                                      const char *filename,
+                                      const char *const *host_names,
+                                      size_t host_name_count);
+/* Restore one trusted, unstripped module without host loading or publication.
+   The identity and complete host-name schema must match. Failure aborts the
+   whole transaction; host values must be initialized anew before commit. */
+JS_EXTERN JSValue JS_ReadModuleStaged(JSContext *ctx,
+                                      JSModuleTransaction *transaction,
+                                      const uint8_t *buf, size_t buf_len,
+                                      const char *filename,
+                                      const char *const *host_names,
+                                      size_t host_name_count);
+JS_EXTERN int JS_CommitModuleTransaction(JSContext *ctx,
+                                         JSModuleTransaction *transaction);
+JS_EXTERN int JS_RollbackModuleTransaction(JSContext *ctx,
+                                           JSModuleTransaction *transaction);
+JS_EXTERN int JS_GetModuleRequestCount(JSContext *ctx, JSModuleDef *module);
+JS_EXTERN JSAtom JS_GetModuleRequestName(JSContext *ctx, JSModuleDef *module,
+                                         int index);
+JS_EXTERN JSValue JS_GetModuleRequestAttributes(JSContext *ctx,
+                                                JSModuleDef *module,
+                                                int index);
+JS_EXTERN int JS_SetModuleDependency(JSContext *ctx, JSModuleDef *module,
+                                      int index, JSModuleDef *target);
+JS_EXTERN int JS_IsModuleAsync(JSContext *ctx, JSModuleDef *module);
+/* Set a runtime export without replacing a statically declared export.
+   Returns 1 when published, 0 when a static export owns the name, or -1. */
+JS_EXTERN int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module,
+                                         JSAtom name, JSValue value);
+JS_EXTERN int JS_SetModuleOpenExports(JSContext *ctx, JSModuleDef *module,
+                                      bool enabled);
+JS_EXTERN int JS_HideModuleNamespaceExport(JSContext *ctx, JSModuleDef *module,
+                                           JSAtom name);
+JS_EXTERN int JS_SetModuleResult(JSContext *ctx, JSModuleDef *module,
+                                  JSValueConst value);
+JS_EXTERN JSValue JS_GetModuleResult(JSContext *ctx, JSModuleDef *module);
+JS_EXTERN int JS_ModuleHasResult(JSContext *ctx, JSModuleDef *module);
+/* Evaluate an already linked synchronous module. The input module value is
+   consumed; a rejected evaluation restores its original reason as exception. */
+JS_EXTERN int JS_EvalModuleSync(JSContext *ctx, JSValue module);
 
 /* only exported for os.Worker() */
 JS_EXTERN JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);
