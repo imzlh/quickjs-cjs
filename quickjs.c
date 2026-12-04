@@ -1242,6 +1242,13 @@ typedef enum JSExportTypeEnum {
     JS_EXPORT_TYPE_INDIRECT,
 } JSExportTypeEnum;
 
+typedef struct JSModuleExportReservation {
+    JSModuleDef *module;
+    JSAtom name;
+    unsigned ref_count;
+    bool retained;
+} JSModuleExportReservation;
+
 typedef struct JSExportEntry {
     union {
         struct {
@@ -1252,6 +1259,7 @@ typedef struct JSExportEntry {
     } u;
     JSExportTypeEnum export_type;
     bool runtime_defined; /* binding created by JS_DefineModuleExport */
+    JSModuleExportReservation *reservation;
     JSAtom local_name; /* '*' if export ns from. not used for local
                           export after compilation */
     JSAtom export_name; /* exported variable name */
@@ -1297,6 +1305,9 @@ struct JSModuleTransaction {
     JSRuntime *owner_rt;
     struct list_head link;
     struct list_head modules;
+    JSModuleExportReservation **export_reservations;
+    int export_reservations_count;
+    int export_reservations_size;
     unsigned ref_count;
     unsigned busy_depth;
     bool release_pending;
@@ -1788,9 +1799,11 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 static const char *JS_AtomGetStr(JSContext *ctx, char *buf, int buf_size, JSAtom atom);
 static void js_free_module_def(JSContext *ctx, JSModuleDef *m);
 static void js_expire_module_transactions(JSContext *ctx);
-static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m);
+static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m,
+                                        JSModuleTransaction *transaction);
 static int js_create_module_function(JSContext *ctx, JSModuleDef *m);
-static int js_link_module(JSContext *ctx, JSModuleDef *m);
+static int js_link_module(JSContext *ctx, JSModuleDef *m,
+                          JSModuleTransaction *transaction);
 static int js_module_attributes_equal(JSContext *ctx, JSValueConst attr1,
                                       JSValueConst attr2);
 static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
@@ -32303,19 +32316,36 @@ static int js_module_ns_add_binding(JSContext *ctx, JSModuleDef *m, JSObject *p,
 }
 
 static JSExportEntry *js_reserve_module_export(JSContext *ctx, JSModuleDef *m,
-                                               JSAtom name)
+                                               JSAtom name,
+                                               JSModuleTransaction *transaction)
 {
     JSExportEntry *me;
     JSVarRef *var_ref;
+    JSModuleExportReservation *reservation = NULL;
+
+    if (transaction && !m->staging_transaction) {
+        if (js_resize_array(ctx, (void **)&transaction->export_reservations,
+                            sizeof(transaction->export_reservations[0]),
+                            &transaction->export_reservations_size,
+                            transaction->export_reservations_count + 1))
+            return NULL;
+        reservation = js_mallocz(ctx, sizeof(*reservation));
+        if (!reservation)
+            return NULL;
+        if (!JS_IsUndefined(m->module_ns) &&
+            js_shape_prepare_update(ctx, JS_VALUE_GET_OBJ(m->module_ns),
+                                     NULL) < 0)
+            goto fail;
+    }
 
     var_ref = js_create_module_var(ctx, true);
     if (!var_ref)
-        return NULL;
+        goto fail;
     me = add_export_entry2(ctx, NULL, m, JS_ATOM_NULL, name,
                            JS_EXPORT_TYPE_LOCAL);
     if (!me) {
         free_var_ref(ctx->rt, var_ref);
-        return NULL;
+        goto fail;
     }
     me->runtime_defined = true;
     me->u.local.var_ref = var_ref;
@@ -32326,9 +32356,125 @@ static JSExportEntry *js_reserve_module_export(JSContext *ctx, JSModuleDef *m,
         JS_FreeAtom(ctx, me->export_name);
         JS_FreeAtom(ctx, me->local_name);
         m->export_entries_count--;
-        return NULL;
+        goto fail;
+    }
+    if (reservation) {
+        reservation->module = m;
+        reservation->name = JS_DupAtom(ctx, name);
+        reservation->ref_count = 1;
+        me->reservation = reservation;
+        transaction->export_reservations[
+            transaction->export_reservations_count++] = reservation;
     }
     return me;
+ fail:
+    js_free(ctx, reservation);
+    return NULL;
+}
+
+static int js_track_module_export_reservation(JSContext *ctx,
+                                              JSModuleTransaction *transaction,
+                                              JSExportEntry *entry)
+{
+    JSModuleExportReservation *reservation = entry->reservation;
+
+    if (!reservation)
+        return 0;
+    if (!transaction) {
+        reservation->retained = true;
+        entry->reservation = NULL;
+        return 0;
+    }
+    if (transaction->export_reservations_count > 0 &&
+        transaction->export_reservations[
+            transaction->export_reservations_count - 1] == reservation)
+        return 0;
+    if (js_resize_array(ctx, (void **)&transaction->export_reservations,
+                        sizeof(transaction->export_reservations[0]),
+                        &transaction->export_reservations_size,
+                        transaction->export_reservations_count + 1))
+        return -1;
+    reservation->ref_count++;
+    transaction->export_reservations[
+        transaction->export_reservations_count++] = reservation;
+    return 0;
+}
+
+static void js_remove_module_export_reservation(JSContext *ctx,
+                                                 JSModuleExportReservation *reservation)
+{
+    JSModuleDef *module = reservation->module;
+    JSExportEntry *entry = find_export_entry(ctx, module, reservation->name);
+
+    assert(entry && entry->reservation == reservation);
+    if (!JS_IsUndefined(module->module_ns)) {
+        JSObject *namespace = JS_VALUE_GET_OBJ(module->module_ns);
+        JSShape *shape = namespace->shape;
+        JSShapeProperty *previous = NULL;
+        intptr_t hash = hash_atom(reservation->name, shape->prop_hash_mask);
+        uint32_t index = prop_hash_end(shape)[-hash - 1];
+
+        /* Reservations keep namespace shapes private so abort cannot allocate. */
+        assert(!shape->is_hashed && JS_REF_COUNT(shape) == 1);
+        while (index) {
+            JSShapeProperty *property = &get_shape_prop(shape)[index - 1];
+            if (property->atom == reservation->name) {
+                JSProperty *value = &namespace->prop[index - 1];
+                assert((property->flags & JS_PROP_TMASK) == JS_PROP_VARREF);
+                assert(value->u.var_ref == entry->u.local.var_ref);
+                if (previous)
+                    previous->hash_next = property->hash_next;
+                else
+                    prop_hash_end(shape)[-hash - 1] = property->hash_next;
+                shape->deleted_prop_count++;
+                free_var_ref(ctx->rt, value->u.var_ref);
+                JS_FreeAtom(ctx, property->atom);
+                property->flags = 0;
+                property->atom = JS_ATOM_NULL;
+                value->u.value = JS_UNDEFINED;
+                while (shape->prop_count > 0 &&
+                       get_shape_prop(shape)[shape->prop_count - 1].atom == JS_ATOM_NULL) {
+                    shape->prop_count--;
+                    shape->deleted_prop_count--;
+                }
+                break;
+            }
+            previous = property;
+            index = property->hash_next;
+        }
+    }
+    free_var_ref(ctx->rt, entry->u.local.var_ref);
+    JS_FreeAtom(ctx, entry->export_name);
+    JS_FreeAtom(ctx, entry->local_name);
+    module->export_entries_count--;
+    memmove(entry, entry + 1, sizeof(*entry) *
+            (module->export_entries_count - (entry - module->export_entries)));
+}
+
+static void js_release_module_export_reservations(JSContext *ctx,
+                                                   JSModuleTransaction *transaction,
+                                                   bool commit)
+{
+    while (transaction->export_reservations_count > 0) {
+        JSModuleExportReservation *reservation = transaction->export_reservations[
+            --transaction->export_reservations_count];
+        if (commit && !reservation->retained) {
+            JSExportEntry *entry = find_export_entry(ctx, reservation->module,
+                                                     reservation->name);
+            assert(entry && entry->reservation == reservation);
+            entry->reservation = NULL;
+            reservation->retained = true;
+        }
+        if (--reservation->ref_count == 0) {
+            if (!reservation->retained)
+                js_remove_module_export_reservation(ctx, reservation);
+            JS_FreeAtom(ctx, reservation->name);
+            js_free(ctx, reservation);
+        }
+    }
+    js_free(ctx, transaction->export_reservations);
+    transaction->export_reservations = NULL;
+    transaction->export_reservations_size = 0;
 }
 
 #ifndef QJS_DISABLE_PARSER
@@ -32424,6 +32570,7 @@ static void js_abort_module_transaction(JSContext *ctx,
         transaction->status == JS_MODULE_TRANSACTION_ROLLED_BACK)
         return;
     transaction->status = JS_MODULE_TRANSACTION_ABORTING;
+    js_release_module_export_reservations(ctx, transaction, false);
     list_for_each(module_link, &transaction->modules) {
         JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
         int request_index;
@@ -32638,7 +32785,7 @@ int JS_CommitModuleTransaction(JSContext *ctx,
     }
     list_for_each(module_link, &transaction->modules) {
         JSModuleDef *module_def = list_entry(module_link, JSModuleDef, link);
-        if (js_link_module(ctx, module_def) < 0)
+        if (js_link_module(ctx, module_def, transaction) < 0)
             return js_fail_module_transaction(ctx, transaction);
     }
 
@@ -32660,6 +32807,7 @@ int JS_CommitModuleTransaction(JSContext *ctx,
         }
     }
 
+    js_release_module_export_reservations(ctx, transaction, true);
     transaction->status = JS_MODULE_TRANSACTION_COMMITTED;
     while (!list_empty(&transaction->modules)) {
         JSModuleDef *module_def =
@@ -33837,7 +33985,8 @@ static JSResolveResultEnum js_resolve_export(JSContext *ctx,
 static JSResolveResultEnum js_resolve_import(JSContext *ctx,
                                              JSResolvedExport *resolved,
                                              JSModuleDef *m,
-                                             JSAtom import_name)
+                                             JSAtom import_name,
+                                             JSModuleTransaction *transaction)
 {
     JSResolveResultEnum ret;
 
@@ -33845,7 +33994,8 @@ static JSResolveResultEnum js_resolve_import(JSContext *ctx,
     if (ret == JS_RESOLVE_RES_FOUND && resolved->is_runtime_candidate &&
         !resolved->entry) {
         resolved->entry = js_reserve_module_export(ctx, resolved->module,
-                                                   resolved->name);
+                                                   resolved->name,
+                                                   transaction);
         if (!resolved->entry)
             return JS_RESOLVE_RES_EXCEPTION;
     }
@@ -33985,15 +34135,17 @@ static JSValue js_module_ns_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
                                      void *opaque)
 {
     JSModuleDef *m = opaque;
-    return js_get_module_namespace(ctx, m);
+    return js_get_module_namespace(ctx, m, NULL);
 }
 
-static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
+static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m,
+                                  JSModuleTransaction *transaction)
 {
     JSValue obj;
     JSObject *p;
     GetExportNamesState s_s, *s = &s_s;
     int i, ret, initial_export_count = m->export_entries_count;
+    bool has_reservation = false;
 
     obj = JS_NewObjectClass(ctx, JS_CLASS_MODULE_NS);
     if (JS_IsException(obj))
@@ -34012,7 +34164,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
         JSResolveResultEnum res;
         JSResolvedExport resolved;
 
-        res = js_resolve_import(ctx, &resolved, m, en->export_name);
+        res = js_resolve_import(ctx, &resolved, m, en->export_name, transaction);
         if (res != JS_RESOLVE_RES_FOUND) {
             if (res != JS_RESOLVE_RES_AMBIGUOUS) {
                 /* for a re-export the binding is missing from the target
@@ -34038,6 +34190,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                 en->u.var_ref = js_get_local_export_var_ref(ctx,
                                                            resolved.module,
                                                            resolved.entry);
+                has_reservation |= resolved.entry->reservation != NULL;
             }
         }
     }
@@ -34074,6 +34227,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     }
     for (i = initial_export_count; i < m->export_entries_count; i++) {
         JSExportEntry *me = &m->export_entries[i];
+        has_reservation |= me->reservation != NULL;
         if (js_module_ns_add_binding(ctx, m, p, me->export_name,
                                      me->u.local.var_ref) < 0)
             goto fail;
@@ -34085,6 +34239,10 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                            JS_AtomToString(ctx, JS_ATOM_Module),
                            0);
 
+    if (has_reservation && js_shape_prepare_update(ctx, p, NULL) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     p->extensible = false;
     return obj;
  fail:
@@ -34093,7 +34251,8 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     return JS_EXCEPTION;
 }
 
-static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m)
+static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m,
+                                        JSModuleTransaction *transaction)
 {
     if (js_check_module_owner(ctx, m) < 0)
         return JS_EXCEPTION;
@@ -34104,7 +34263,7 @@ static JSValue js_get_module_namespace(JSContext *ctx, JSModuleDef *m)
     }
     if (JS_IsUndefined(m->module_ns)) {
         JSValue val;
-        val = js_build_module_ns(ctx, m);
+        val = js_build_module_ns(ctx, m, transaction);
         if (JS_IsException(val))
             return JS_EXCEPTION;
         m->module_ns = val;
@@ -34116,7 +34275,7 @@ JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
 {
     if (js_check_module_public(ctx, m) < 0)
         return JS_EXCEPTION;
-    return js_get_module_namespace(ctx, m);
+    return js_get_module_namespace(ctx, m, NULL);
 }
 
 #ifdef ENABLE_DUMPS // JS_DUMP_MODULE_RESOLVE
@@ -34471,7 +34630,8 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 /* Prepare a module to be executed by resolving all the imported
    variables. */
 static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
-                                   JSModuleDef **pstack_top, int index)
+                                   JSModuleDef **pstack_top, int index,
+                                   JSModuleTransaction *transaction)
 {
     int i;
     JSImportEntry *mi;
@@ -34513,7 +34673,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         m1 = rme->module;
-        index = js_inner_module_linking(ctx, m1, pstack_top, index);
+        index = js_inner_module_linking(ctx, m1, pstack_top, index, transaction);
         if (index < 0)
             goto fail;
         assert(m1->status == JS_MODULE_STATUS_LINKING ||
@@ -34553,7 +34713,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             JSModuleDef *m1;
             JSAtom import_name = me->local_name;
             m1 = m->req_module_entries[me->u.req_module_idx].module;
-            ret = js_resolve_import(ctx, &resolved, m1, import_name);
+            ret = js_resolve_import(ctx, &resolved, m1, import_name, transaction);
             if (ret != JS_RESOLVE_RES_FOUND) {
                 /* the binding is missing from the re-exported module m1, not
                    from the re-exporting module m; report m1 and the name being
@@ -34561,6 +34721,10 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                 js_resolve_export_throw_error(ctx, ret, m1, import_name);
                 goto fail;
             }
+            if (!resolved.is_namespace &&
+                js_track_module_export_reservation(ctx, transaction,
+                                                   resolved.entry) < 0)
+                goto fail;
         }
     }
 
@@ -34595,7 +34759,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             if (mi->import_name == JS_ATOM__star_) {
                 JSValue val;
                 /* name space import */
-                val = js_get_module_namespace(ctx, m1);
+                val = js_get_module_namespace(ctx, m1, transaction);
                 if (JS_IsException(val))
                     goto fail;
                 /* Linking can be retried after another import/export fails.
@@ -34609,7 +34773,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                 JSResolveResultEnum ret;
                 JSResolvedExport resolved;
 
-                ret = js_resolve_import(ctx, &resolved, m1, mi->import_name);
+                ret = js_resolve_import(ctx, &resolved, m1, mi->import_name,
+                                        transaction);
                 if (ret != JS_RESOLVE_RES_FOUND) {
                     js_resolve_export_throw_error(ctx, ret, m1, mi->import_name);
                     goto fail;
@@ -34617,7 +34782,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                 if (resolved.is_namespace) {
                     JSValue val;
                     /* name space import from */
-                    val = js_get_module_namespace(ctx, resolved.namespace_module);
+                    val = js_get_module_namespace(ctx, resolved.namespace_module,
+                                                   transaction);
                     if (JS_IsException(val))
                         goto fail;
                     var_ref = js_create_module_var(ctx, true);
@@ -34632,6 +34798,9 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                     module_trace(ctx, "namespace from\n");
 
                 } else {
+                    if (js_track_module_export_reservation(ctx, transaction,
+                                                           resolved.entry) < 0)
+                        goto fail;
                     var_ref = js_get_local_export_var_ref(ctx, resolved.module,
                                                          resolved.entry);
                     if (!var_ref) {
@@ -34714,7 +34883,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
 
 /* Prepare a module to be executed by resolving all the imported
    variables. */
-static int js_link_module(JSContext *ctx, JSModuleDef *m)
+static int js_link_module(JSContext *ctx, JSModuleDef *m,
+                          JSModuleTransaction *transaction)
 {
     JSModuleDef *stack_top, *m1;
 
@@ -34730,7 +34900,7 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
            m->status == JS_MODULE_STATUS_EVALUATING_ASYNC ||
            m->status == JS_MODULE_STATUS_EVALUATED);
     stack_top = NULL;
-    if (js_inner_module_linking(ctx, m, &stack_top, 0) < 0) {
+    if (js_inner_module_linking(ctx, m, &stack_top, 0, transaction) < 0) {
         while (stack_top != NULL) {
             m1 = stack_top;
             assert(m1->status == JS_MODULE_STATUS_LINKING);
@@ -34861,6 +35031,10 @@ static void *js_define_module_export(JSContext *ctx, JSModuleDef *m,
             m->export_entries_count--;
         }
         return NULL;
+    }
+    if (me->reservation) {
+        me->reservation->retained = true;
+        me->reservation = NULL;
     }
     set_value(ctx, var_ref->pvalue, val);
 
@@ -35062,7 +35236,7 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
     if (JS_IsException(evaluate_promise))
         goto fail;
 
-    ns = js_get_module_namespace(ctx, m);
+    ns = js_get_module_namespace(ctx, m, NULL);
     if (JS_IsException(ns))
         goto fail;
 
@@ -41770,7 +41944,7 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
         JS_FreeValue(ctx, fun_obj);
         if (js_create_module_function(ctx, m) < 0)
             goto fail;
-        if (js_link_module(ctx, m) < 0)
+        if (js_link_module(ctx, m, NULL) < 0)
             goto fail;
         ret_val = js_evaluate_module(ctx, m);
         if (JS_IsException(ret_val)) {
@@ -41820,7 +41994,7 @@ int JS_EvalModuleSync(JSContext *ctx, JSValue module)
     }
     if (js_resolve_module(ctx, module_def) < 0 ||
         js_create_module_function(ctx, module_def) < 0 ||
-        js_link_module(ctx, module_def) < 0) {
+        js_link_module(ctx, module_def, NULL) < 0) {
         JS_FreeValue(ctx, module);
         return -1;
     }

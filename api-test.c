@@ -1225,6 +1225,7 @@ static void compiled_module_runtime_exports(void)
                        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     assert(!JS_IsException(provider));
     runtime_export_provider = JS_VALUE_GET_PTR(provider);
+    assert(JS_SetModuleOpenExports(ctx, runtime_export_provider, true) == 0);
     extra_atom = JS_NewAtom(ctx, "extra");
     assert(extra_atom != JS_ATOM_NULL);
     assert(JS_DefineModuleExport(ctx, runtime_export_provider, extra_atom,
@@ -1266,6 +1267,96 @@ static void compiled_module_runtime_exports(void)
     assert(JS_ToInt32(ctx, &result, value) == 0);
     assert(result == 20);
     JS_FreeValue(ctx, value);
+
+    {
+        static const char failed_code[] =
+            "import { forwarded } from 'runtime-forward';"
+            "import { extra } from 'runtime-provider';"
+            "import { clash } from 'runtime-ambiguous';"
+            "void forwarded; void extra; void clash";
+        static const char forward_code[] =
+            "export { ghost as forwarded } from 'runtime-provider'";
+        static const char ambiguous_code[] =
+            "export * from 'runtime-left'; export * from 'runtime-right'";
+        static const char left_code[] = "export const clash = 1";
+        static const char right_code[] = "export const clash = 2";
+        JSModuleTransaction *transaction = JS_NewModuleTransaction(ctx);
+        JSValue failed, forward, ambiguous, left, right, error, same_ns, forward_ns;
+        JSAtom ghost_atom = JS_NewAtom(ctx, "ghost");
+
+        assert(transaction);
+        assert(ghost_atom != JS_ATOM_NULL);
+        failed = JS_EvalModuleStaged(ctx, transaction, failed_code,
+                                     strlen(failed_code), "runtime-failed", NULL, 0);
+        forward = JS_EvalModuleStaged(ctx, transaction, forward_code,
+                                      strlen(forward_code), "runtime-forward", NULL, 0);
+        ambiguous = JS_EvalModuleStaged(ctx, transaction, ambiguous_code,
+                                        strlen(ambiguous_code), "runtime-ambiguous", NULL, 0);
+        left = JS_EvalModuleStaged(ctx, transaction, left_code,
+                                   strlen(left_code), "runtime-left", NULL, 0);
+        right = JS_EvalModuleStaged(ctx, transaction, right_code,
+                                    strlen(right_code), "runtime-right", NULL, 0);
+        assert(JS_IsModule(failed) && JS_IsModule(forward));
+        assert(JS_IsModule(ambiguous) && JS_IsModule(left) && JS_IsModule(right));
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(failed), 0,
+                                      JS_VALUE_GET_PTR(forward)) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(failed), 1,
+                                      runtime_export_provider) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(failed), 2,
+                                      JS_VALUE_GET_PTR(ambiguous)) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(forward), 0,
+                                      runtime_export_provider) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(ambiguous), 0,
+                                      JS_VALUE_GET_PTR(left)) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(ambiguous), 1,
+                                      JS_VALUE_GET_PTR(right)) == 0);
+        assert(JS_CommitModuleTransaction(ctx, transaction) < 0);
+        error = JS_GetException(ctx);
+        assert(JS_IsError(error));
+        JS_FreeValue(ctx, error);
+        assert(JS_HasProperty(ctx, ns, ghost_atom) == 0);
+        value = JS_GetProperty(ctx, ns, ghost_atom);
+        assert(JS_IsUndefined(value));
+        JS_FreeValue(ctx, value);
+        same_ns = JS_GetModuleNamespace(ctx, runtime_export_provider);
+        assert(JS_VALUE_GET_PTR(same_ns) == JS_VALUE_GET_PTR(ns));
+        JS_FreeValue(ctx, same_ns);
+        JS_FreeValue(ctx, failed);
+        JS_FreeValue(ctx, forward);
+        JS_FreeValue(ctx, ambiguous);
+        JS_FreeValue(ctx, left);
+        JS_FreeValue(ctx, right);
+        JS_FreeModuleTransaction(rt, transaction);
+
+        transaction = JS_NewModuleTransaction(ctx);
+        assert(transaction);
+        forward = JS_EvalModuleStaged(ctx, transaction, forward_code,
+                                      strlen(forward_code), "runtime-forward", NULL, 0);
+        assert(JS_IsModule(forward));
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(forward), 0,
+                                      runtime_export_provider) == 0);
+        assert(JS_CommitModuleTransaction(ctx, transaction) == 0);
+        assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, ghost_atom,
+                                         JS_NewInt32(ctx, 30)) == 1);
+        forward_ns = JS_GetModuleNamespace(ctx, JS_VALUE_GET_PTR(forward));
+        assert(!JS_IsException(forward_ns));
+        assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, ghost_atom,
+                                         JS_NewInt32(ctx, 31)) == 1);
+        value = JS_GetPropertyStr(ctx, forward_ns, "forwarded");
+        assert(JS_ToInt32(ctx, &result, value) == 0);
+        assert(result == 31);
+        JS_FreeValue(ctx, value);
+        assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, extra_atom,
+                                         JS_NewInt32(ctx, 40)) == 1);
+        value = eval(ctx, "runtimeExportRead()[1]");
+        assert(JS_ToInt32(ctx, &result, value) == 0);
+        assert(result == 40);
+        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, forward_ns);
+        JS_FreeValue(ctx, forward);
+        JS_FreeModuleTransaction(rt, transaction);
+        JS_FreeAtom(ctx, ghost_atom);
+    }
     JS_FreeValue(ctx, ns);
     JS_FreeAtom(ctx, extra_atom);
     JS_FreeValue(ctx, consumer);
