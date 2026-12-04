@@ -1175,6 +1175,31 @@ static JSModuleDef *runtime_export_loader(JSContext *ctx, const char *name,
     return NULL;
 }
 
+static JSValue runtime_export_replace_during_get(JSContext *ctx,
+                                                 JSValueConst this_val,
+                                                 int argc,
+                                                 JSValueConst *argv)
+{
+    JSAtom extra_atom = JS_NewAtom(ctx, "extra");
+    int index;
+    for (index = 0; index < 64; index++) {
+        char name[32];
+        JSAtom atom;
+        snprintf(name, sizeof(name), "getter-added-%d", index);
+        atom = JS_NewAtom(ctx, name);
+        assert(atom != JS_ATOM_NULL);
+        assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, atom,
+                                         JS_NewInt32(ctx, index)) == 1);
+        JS_FreeAtom(ctx, atom);
+    }
+    assert(extra_atom != JS_ATOM_NULL);
+    assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, extra_atom,
+                                     JS_NewInt32(ctx, 77)) == 1);
+    JS_FreeAtom(ctx, extra_atom);
+    JS_RunGC(JS_GetRuntime(ctx));
+    return JS_NewInt32(ctx, 76);
+}
+
 static void compiled_module_namespace_before_link(void)
 {
     static const char code[] = "export const value = 1";
@@ -1269,6 +1294,110 @@ static void compiled_module_runtime_exports(void)
     JS_FreeValue(ctx, value);
 
     {
+        static const char getter_code[] =
+            "(globalThis.runtimeGetterCalls = 0,"
+            " globalThis.runtimeGetterValue = 21,"
+            " () => { runtimeGetterCalls++; return runtimeGetterValue; })";
+        JSAtom fixed_atom = JS_NewAtom(ctx, "fixed");
+        JSPropertyDescriptor descriptor;
+        JSValue getter = eval(ctx, getter_code);
+        assert(!JS_IsException(getter));
+        assert(fixed_atom != JS_ATOM_NULL);
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               fixed_atom, JS_DupValue(ctx, getter)) == 0);
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               extra_atom, getter) == 1);
+        getter = eval(ctx, "(function () { 'use strict'; return this === undefined; })");
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               extra_atom, getter) == 1);
+        assert(JS_GetModuleNamespaceExportDescriptor(ctx, &descriptor, ns,
+                                                      extra_atom) == 1);
+        value = JS_Call(ctx, descriptor.getter, ns, 0, NULL);
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, descriptor.value);
+        JS_FreeValue(ctx, descriptor.getter);
+        JS_FreeValue(ctx, descriptor.setter);
+        getter = eval(ctx, "() => { runtimeGetterCalls++; return runtimeGetterValue; }");
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               extra_atom, getter) == 1);
+        assert(JS_GetModuleNamespaceExportDescriptor(ctx, &descriptor, ns,
+                                                      extra_atom) == 1);
+        assert(descriptor.flags & JS_PROP_GETSET);
+        assert(JS_IsUndefined(descriptor.value));
+        assert(JS_IsFunction(ctx, descriptor.getter));
+        JS_FreeValue(ctx, descriptor.value);
+        JS_FreeValue(ctx, descriptor.getter);
+        JS_FreeValue(ctx, descriptor.setter);
+        global = JS_GetGlobalObject(ctx);
+        assert(JS_SetPropertyStr(ctx, global, "runtimeExportNS",
+                                  JS_DupValue(ctx, ns)) == 1);
+        value = eval(ctx,
+            "Object.keys(runtimeExportNS).includes('extra') &&"
+            " ('extra' in runtimeExportNS) &&"
+            " Object.hasOwn(runtimeExportNS, 'extra') && runtimeGetterCalls === 0");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        value = eval(ctx, "runtimeExportRead()[1] === 21 && runtimeGetterCalls === 1");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        value = JS_GetProperty(ctx, ns, extra_atom);
+        assert(JS_ToInt32(ctx, &result, value) == 0 && result == 21);
+        JS_FreeValue(ctx, value);
+        assert(JS_GetOwnProperty(ctx, &descriptor, ns, extra_atom) == 1);
+        assert(JS_ToInt32(ctx, &result, descriptor.value) == 0 && result == 21);
+        JS_FreeValue(ctx, descriptor.value);
+        JS_FreeValue(ctx, descriptor.getter);
+        JS_FreeValue(ctx, descriptor.setter);
+        value = eval(ctx,
+            "runtimeGetterCalls === 3 &&"
+            " Reflect.defineProperty(runtimeExportNS, 'extra', { value: 21 }) &&"
+            " !Reflect.defineProperty(runtimeExportNS, 'extra', { writable: false }) &&"
+            " !Reflect.defineProperty(runtimeExportNS, 'extra', { get() {} }) &&"
+            " runtimeGetterCalls === 4 &&"
+            " (runtimeGetterValue = 22, runtimeExportNS.extra === 22) &&"
+            " runtimeGetterCalls === 5 && runtimeExportNS.fixed === 1");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+
+        getter = eval(ctx,
+            "(globalThis.runtimeGetterError = new Error('lazy export'),"
+            " () => { throw runtimeGetterError; })");
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               extra_atom, getter) == 1);
+        value = eval(ctx,
+            "(() => { let caught = 0;"
+            " for (const read of [() => runtimeExportNS.extra,"
+            "                    () => runtimeExportRead()[1],"
+            "                    () => Object.getOwnPropertyDescriptor(runtimeExportNS, 'extra'),"
+            "                    () => Reflect.defineProperty(runtimeExportNS, 'extra', { value: 1 })]) {"
+            "   try { read(); } catch (error) { if (error === runtimeGetterError) caught++; }"
+            " } return caught === 4; })()");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        assert(JS_DefineModuleExport(ctx, runtime_export_provider, extra_atom,
+                                     JS_NewInt32(ctx, 23)) != NULL);
+        value = eval(ctx, "runtimeExportNS.extra === 23 && runtimeExportRead()[1] === 23");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+
+        assert(JS_SetPropertyStr(ctx, global, "runtimeExportReplace",
+            JS_NewCFunction(ctx, runtime_export_replace_during_get,
+                            "runtimeExportReplace", 0)) == 1);
+        getter = eval(ctx, "() => runtimeExportReplace()");
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               extra_atom, getter) == 1);
+        value = eval(ctx,
+            "Reflect.defineProperty(runtimeExportNS, 'extra', { value: 76 }) &&"
+            " runtimeExportNS.extra === 77 && runtimeExportRead()[1] === 77 &&"
+            " runtimeExportNS['getter-added-63'] === 63");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, global);
+        JS_FreeAtom(ctx, fixed_atom);
+    }
+
+    {
         static const char failed_code[] =
             "import { forwarded } from 'runtime-forward';"
             "import { extra } from 'runtime-provider';"
@@ -1276,12 +1405,16 @@ static void compiled_module_runtime_exports(void)
             "void forwarded; void extra; void clash";
         static const char forward_code[] =
             "export { ghost as forwarded } from 'runtime-provider'";
+        static const char forward_consumer_code[] =
+            "import { forwarded } from 'runtime-forward';"
+            "globalThis.runtimeForwardRead = () => forwarded";
         static const char ambiguous_code[] =
             "export * from 'runtime-left'; export * from 'runtime-right'";
         static const char left_code[] = "export const clash = 1";
         static const char right_code[] = "export const clash = 2";
         JSModuleTransaction *transaction = JS_NewModuleTransaction(ctx);
         JSValue failed, forward, ambiguous, left, right, error, same_ns, forward_ns;
+        JSValue forward_consumer;
         JSAtom ghost_atom = JS_NewAtom(ctx, "ghost");
 
         assert(transaction);
@@ -1332,9 +1465,15 @@ static void compiled_module_runtime_exports(void)
         assert(transaction);
         forward = JS_EvalModuleStaged(ctx, transaction, forward_code,
                                       strlen(forward_code), "runtime-forward", NULL, 0);
+        forward_consumer = JS_EvalModuleStaged(ctx, transaction, forward_consumer_code,
+                                               strlen(forward_consumer_code),
+                                               "runtime-forward-consumer", NULL, 0);
         assert(JS_IsModule(forward));
+        assert(JS_IsModule(forward_consumer));
         assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(forward), 0,
                                       runtime_export_provider) == 0);
+        assert(JS_SetModuleDependency(ctx, JS_VALUE_GET_PTR(forward_consumer), 0,
+                                      JS_VALUE_GET_PTR(forward)) == 0);
         assert(JS_CommitModuleTransaction(ctx, transaction) == 0);
         assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, ghost_atom,
                                          JS_NewInt32(ctx, 30)) == 1);
@@ -1346,6 +1485,28 @@ static void compiled_module_runtime_exports(void)
         assert(JS_ToInt32(ctx, &result, value) == 0);
         assert(result == 31);
         JS_FreeValue(ctx, value);
+        value = eval(ctx,
+            "(runtimeGetterCalls = 0, runtimeGetterValue = 50,"
+            " () => { runtimeGetterCalls++; return runtimeGetterValue; })");
+        assert(JS_SetModuleRuntimeExportGetter(ctx, runtime_export_provider,
+                                               ghost_atom, value) == 1);
+        promise = JS_EvalFunction(ctx, JS_DupValue(ctx, forward_consumer));
+        assert(JS_PromiseState(ctx, promise) == JS_PROMISE_FULFILLED);
+        JS_FreeValue(ctx, promise);
+        value = eval(ctx, "runtimeGetterCalls === 0 && runtimeForwardRead() === 50");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        value = JS_GetPropertyStr(ctx, forward_ns, "forwarded");
+        assert(JS_ToInt32(ctx, &result, value) == 0 && result == 50);
+        JS_FreeValue(ctx, value);
+        value = eval(ctx, "runtimeGetterCalls === 2");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, ghost_atom,
+                                         JS_NewInt32(ctx, 51)) == 1);
+        value = eval(ctx, "runtimeForwardRead() === 51 && runtimeGetterCalls === 2");
+        assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
         assert(JS_SetModuleRuntimeExport(ctx, runtime_export_provider, extra_atom,
                                          JS_NewInt32(ctx, 40)) == 1);
         value = eval(ctx, "runtimeExportRead()[1]");
@@ -1353,6 +1514,7 @@ static void compiled_module_runtime_exports(void)
         assert(result == 40);
         JS_FreeValue(ctx, value);
         JS_FreeValue(ctx, forward_ns);
+        JS_FreeValue(ctx, forward_consumer);
         JS_FreeValue(ctx, forward);
         JS_FreeModuleTransaction(rt, transaction);
         JS_FreeAtom(ctx, ghost_atom);

@@ -557,7 +557,8 @@ typedef struct JSVarRef {
        `arguments`, closures in parameter initialisers) are adopted by
        async_func_set_gc_obj(). Cleared when the var_ref is detached; the
        ref is released on detach/free. */
-    uint8_t is_coro;
+    uint8_t is_coro : 1;
+    uint8_t is_module_accessor : 1;
     JSValue *pvalue; /* pointer to the value, either on the stack or
                         to 'value' */
     union {
@@ -3468,6 +3469,14 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
     JS_FreeValue(ctx, old_val);
 }
 
+static inline JSValue js_get_var_ref_value(JSContext *ctx, JSVarRef *var_ref)
+{
+    JSValue value = js_dup(*var_ref->pvalue);
+    if (unlikely(var_ref->is_module_accessor))
+        return JS_CallFree(ctx, value, JS_UNDEFINED, 0, NULL);
+    return value;
+}
+
 void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
 {
     assert(class_id < ctx->rt->class_count);
@@ -3737,6 +3746,7 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
                     goto done;
                 }
                 if (var_refs && var_refs[i] && var_refs[i]->pvalue) {
+                    var_refs[i]->is_module_accessor = false;
                     set_value(ctx, var_refs[i]->pvalue, js_dup(value));
                     rc = 0;
                 }
@@ -10433,7 +10443,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                     JSValue val = *pr->u.var_ref->pvalue;
                     if (unlikely(JS_IsUninitialized(val)))
                         return JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
-                    return js_dup(val);
+                    return js_get_var_ref_value(ctx, pr->u.var_ref);
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                     /* Instantiate property and retry */
                     if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
@@ -11089,7 +11099,11 @@ retry:
                         JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
                         return -1;
                     }
-                    desc->value = js_dup(val);
+                    desc->value = js_get_var_ref_value(ctx, pr->u.var_ref);
+                    if (JS_IsException(desc->value)) {
+                        desc->value = JS_UNDEFINED;
+                        return -1;
+                    }
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                     /* Instantiate property and retry */
                     if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
@@ -12620,6 +12634,29 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             goto redo_prop_update;
         }
 
+        if (p->class_id == JS_CLASS_MODULE_NS &&
+            (prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+            if ((flags & (JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE)) ==
+                JS_PROP_HAS_WRITABLE)
+                goto not_configurable;
+            if (flags & JS_PROP_HAS_VALUE) {
+                JSValue current_value;
+                bool same;
+                if (unlikely(JS_IsUninitialized(*pr->u.var_ref->pvalue))) {
+                    JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                    return -1;
+                }
+                current_value = js_get_var_ref_value(ctx, pr->u.var_ref);
+                if (JS_IsException(current_value))
+                    return -1;
+                same = js_same_value(ctx, val, current_value);
+                JS_FreeValue(ctx, current_value);
+                if (!same)
+                    goto not_configurable;
+            }
+            return true;
+        }
+
         if (flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE |
                      JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
             if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
@@ -12701,13 +12738,6 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 }
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
                     if (flags & JS_PROP_HAS_VALUE) {
-                        if (p->class_id == JS_CLASS_MODULE_NS) {
-                            /* JS_PROP_WRITABLE is always true for variable
-                               references, but they are write protected in module name
-                               spaces. */
-                            if (!js_same_value(ctx, val, *pr->u.var_ref->pvalue))
-                                goto not_configurable;
-                        }
                         /* update the reference */
                         set_value(ctx, pr->u.var_ref->pvalue, js_dup(val));
                     }
@@ -18975,6 +19005,7 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
     JS_REF_COUNT(var_ref) = 1;
     var_ref->is_detached = true;
     var_ref->is_coro = false;
+    var_ref->is_module_accessor = false;
     var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
     if (is_gc_object)
@@ -19021,6 +19052,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->is_detached = false;
         var_ref->is_lexical = false;
         var_ref->is_const = false;
+        var_ref->is_module_accessor = false;
         var_ref->var_ref_idx = var_ref_idx;
         var_ref->stack_frame = sf;
         sf->var_refs[var_ref_idx] = var_ref;
@@ -19048,6 +19080,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = true;
         var_ref->is_coro = false;
+        var_ref->is_module_accessor = false;
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
@@ -20502,10 +20535,21 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_set_arg1): set_value(ctx, &arg_buf[1], js_dup(sp[-1])); BREAK;
         CASE(OP_set_arg2): set_value(ctx, &arg_buf[2], js_dup(sp[-1])); BREAK;
         CASE(OP_set_arg3): set_value(ctx, &arg_buf[3], js_dup(sp[-1])); BREAK;
-        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
-        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
-        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_refs[2]->pvalue); BREAK;
-        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_refs[3]->pvalue); BREAK;
+        CASE(OP_get_var_ref0):
+        CASE(OP_get_var_ref1):
+        CASE(OP_get_var_ref2):
+        CASE(OP_get_var_ref3):
+            {
+                JSVarRef *var_ref = var_refs[opcode - OP_get_var_ref0];
+                JSValue value;
+                if (unlikely(var_ref->is_module_accessor))
+                    sf->cur_pc = pc;
+                value = js_get_var_ref_value(ctx, var_ref);
+                if (unlikely(JS_IsException(value)))
+                    goto exception;
+                *sp++ = value;
+            }
+            BREAK;
         CASE(OP_put_var_ref0): set_value(ctx, var_refs[0]->pvalue, *--sp); BREAK;
         CASE(OP_put_var_ref1): set_value(ctx, var_refs[1]->pvalue, *--sp); BREAK;
         CASE(OP_put_var_ref2): set_value(ctx, var_refs[2]->pvalue, *--sp); BREAK;
@@ -20519,10 +20563,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int idx;
                 JSValue val;
+                JSVarRef *var_ref;
                 idx = get_u16(pc);
                 pc += 2;
-                val = *var_refs[idx]->pvalue;
-                sp[0] = js_dup(val);
+                var_ref = var_refs[idx];
+                if (unlikely(var_ref->is_module_accessor))
+                    sf->cur_pc = pc;
+                val = js_get_var_ref_value(ctx, var_ref);
+                if (unlikely(JS_IsException(val)))
+                    goto exception;
+                sp[0] = val;
                 sp++;
             }
             BREAK;
@@ -20547,14 +20597,21 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int idx;
                 JSValue val;
+                JSVarRef *var_ref;
                 idx = get_u16(pc);
                 pc += 2;
-                val = *var_refs[idx]->pvalue;
+                var_ref = var_refs[idx];
+                val = *var_ref->pvalue;
                 if (unlikely(JS_IsUninitialized(val))) {
                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
                     goto exception;
                 }
-                sp[0] = js_dup(val);
+                if (unlikely(var_ref->is_module_accessor))
+                    sf->cur_pc = pc;
+                val = js_get_var_ref_value(ctx, var_ref);
+                if (unlikely(JS_IsException(val)))
+                    goto exception;
+                sp[0] = val;
                 sp++;
             }
             BREAK;
@@ -33137,6 +33194,7 @@ int JS_SetModuleExport(JSContext *ctx, JSModuleDef *m, const char *export_name,
     JS_FreeAtom(ctx, name);
     if (!me)
         goto fail;
+    me->u.local.var_ref->is_module_accessor = false;
     set_value(ctx, me->u.local.var_ref->pvalue, val);
     return 0;
  fail:
@@ -34278,6 +34336,48 @@ JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
     return js_get_module_namespace(ctx, m, NULL);
 }
 
+static JSValue js_module_export_descriptor_get(JSContext *ctx,
+                                                JSValueConst this_val,
+                                                int argc, JSValueConst *argv,
+                                                int magic,
+                                                JSValueConst *func_data)
+{
+    return JS_CallFree(ctx, js_dup(func_data[0]), JS_UNDEFINED, 0, NULL);
+}
+
+int JS_GetModuleNamespaceExportDescriptor(JSContext *ctx,
+                                          JSPropertyDescriptor *desc,
+                                          JSValueConst namespace, JSAtom name)
+{
+    JSObject *object;
+    JSShapeProperty *property;
+    JSProperty *value;
+
+    if (!JS_IsObject(namespace) ||
+        JS_VALUE_GET_OBJ(namespace)->class_id != JS_CLASS_MODULE_NS) {
+        JS_ThrowTypeError(ctx, "module namespace expected");
+        return -1;
+    }
+    object = JS_VALUE_GET_OBJ(namespace);
+    property = find_own_property(&value, object, name);
+    if (property && (property->flags & JS_PROP_TMASK) == JS_PROP_VARREF &&
+        value->u.var_ref->is_module_accessor) {
+        int flags = property->flags & (JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JSValue callback = js_dup(*value->u.var_ref->pvalue);
+        JSValue getter = JS_NewCFunctionData(ctx, js_module_export_descriptor_get,
+                                              0, 0, 1, vc(&callback));
+        JS_FreeValue(ctx, callback);
+        if (JS_IsException(getter))
+            return -1;
+        desc->flags = flags | JS_PROP_GETSET;
+        desc->value = JS_UNDEFINED;
+        desc->getter = getter;
+        desc->setter = JS_UNDEFINED;
+        return 1;
+    }
+    return JS_GetOwnPropertyInternal2(ctx, desc, object, name, NULL);
+}
+
 #ifdef ENABLE_DUMPS // JS_DUMP_MODULE_RESOLVE
 #define module_trace(ctx, ...) \
    do { \
@@ -34395,6 +34495,7 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
     var_ref->pvalue = &var_ref->value;
     var_ref->is_detached = true;
     var_ref->is_coro = false;
+    var_ref->is_module_accessor = false;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;
 }
@@ -34941,7 +35042,7 @@ static int js_check_runtime_export_name(JSContext *ctx, JSModuleDef *m,
 
 static void *js_define_module_export(JSContext *ctx, JSModuleDef *m,
                                      JSAtom name, JSValue val,
-                                     bool allow_staged)
+                                     bool allow_staged, bool is_accessor)
 {
     JSExportEntry *me;
     JSVarRef *var_ref;
@@ -35036,6 +35137,7 @@ static void *js_define_module_export(JSContext *ctx, JSModuleDef *m,
         me->reservation->retained = true;
         me->reservation = NULL;
     }
+    var_ref->is_module_accessor = is_accessor;
     set_value(ctx, var_ref->pvalue, val);
 
     return var_ref;
@@ -35044,17 +35146,27 @@ static void *js_define_module_export(JSContext *ctx, JSModuleDef *m,
 void* JS_DefineModuleExport(JSContext *ctx, JSModuleDef *m, JSAtom name,
                             JSValue val)
 {
-    return js_define_module_export(ctx, m, name, val, false);
+    return js_define_module_export(ctx, m, name, val, false, false);
 }
 
-int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module_def,
-                             JSAtom atom, JSValue value)
+static int js_set_module_runtime_export(JSContext *ctx, JSModuleDef *module_def,
+                                         JSAtom atom, JSValue value,
+                                         bool is_accessor)
 {
     JSExportEntry *entry;
     void *var_ref;
 
     if (js_check_module_owner(ctx, module_def) < 0) {
         JS_FreeValue(ctx, value);
+        return -1;
+    }
+    if (is_accessor && (!JS_IsFunction(ctx, value) ||
+                        module_def->mutable_namespace)) {
+        const char *message = module_def->mutable_namespace
+            ? "accessor exports require a module namespace"
+            : "module export getter must be callable";
+        JS_FreeValue(ctx, value);
+        JS_ThrowTypeError(ctx, "%s", message);
         return -1;
     }
     entry = find_export_entry(ctx, module_def, atom);
@@ -35070,10 +35182,23 @@ int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module_def,
             return ret;
         }
     }
-    var_ref = js_define_module_export(ctx, module_def, atom, value, true);
+    var_ref = js_define_module_export(ctx, module_def, atom, value, true,
+                                      is_accessor);
     if (!var_ref)
         return -1;
     return 1;
+}
+
+int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module_def,
+                             JSAtom atom, JSValue value)
+{
+    return js_set_module_runtime_export(ctx, module_def, atom, value, false);
+}
+
+int JS_SetModuleRuntimeExportGetter(JSContext *ctx, JSModuleDef *module_def,
+                                    JSAtom atom, JSValue getter)
+{
+    return js_set_module_runtime_export(ctx, module_def, atom, getter, true);
 }
 
 void JS_FreeModuleExport(JSRuntime* rt, void* module_var) {

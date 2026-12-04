@@ -1663,6 +1663,12 @@ JS_EXTERN int JS_IsModuleAsync(JSContext *ctx, JSModuleDef *module);
    Returns 1 when published, 0 when a static export owns the name, or -1. */
 JS_EXTERN int JS_SetModuleRuntimeExport(JSContext *ctx, JSModuleDef *module,
                                          JSAtom name, JSValue value);
+JS_EXTERN int JS_SetModuleRuntimeExportGetter(JSContext *ctx, JSModuleDef *module,
+                                               JSAtom name, JSValue getter);
+JS_EXTERN int JS_GetModuleNamespaceExportDescriptor(JSContext *ctx,
+                                                     JSPropertyDescriptor *desc,
+                                                     JSValueConst namespace,
+                                                     JSAtom name);
 JS_EXTERN int JS_SetModuleOpenExports(JSContext *ctx, JSModuleDef *module,
                                       bool enabled);
 JS_EXTERN int JS_HideModuleNamespaceExport(JSContext *ctx, JSModuleDef *module,
