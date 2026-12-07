@@ -362,6 +362,7 @@ typedef enum JSExecutionNodeKind {
     JS_EXECUTION_NODE_ASYNC_FUNCTION,
     JS_EXECUTION_NODE_ASYNC_GENERATOR,
     JS_EXECUTION_NODE_PROMISE,
+    JS_EXECUTION_NODE_MODULE,
 } JSExecutionNodeKind;
 
 typedef struct JSExecutionNode {
@@ -1374,6 +1375,7 @@ struct JSModuleDef {
     int host_bindings_size;
     bool host_bindings_sealed;
     JSModuleStatus status : 8;
+    JSExecutionNode execution;
     /* temp use during js_module_link() & js_module_evaluate() */
     int dfs_index, dfs_ancestor_index;
     JSModuleDef *stack_prev;
@@ -32064,6 +32066,7 @@ static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name,
     JS_REF_COUNT(m) = 1;
     m->owner_ctx = ctx;
     m->owner_rt = ctx->rt;
+    js_execution_node_init(&m->execution, NULL, JS_EXECUTION_NODE_MODULE);
     m->module_name = name;
     m->staging_transaction = transaction;
     m->module_ns = JS_UNDEFINED;
@@ -32196,6 +32199,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
        finalizers can re-enter the API while the context is being destroyed. */
     m->owner_ctx = NULL;
     list_del(&m->link);
+    js_execution_node_free(owner_rt, &m->execution);
 
     JS_FreeAtom(ctx, m->module_name);
 
@@ -35589,7 +35593,8 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
 
     /* cannot run JS_LoadModuleInternal synchronously because it would
        cause an unexpected recursion in js_evaluate_module() */
-    if (JS_EnqueueJob(ctx, js_dynamic_import_job, countof(args), vc(args)) < 0)
+    if (js_enqueue_job(ctx, js_dynamic_import_job, countof(args), vc(args),
+                       ctx->rt->execution_scope) < 0)
         goto exception;
 done:
     JS_FreeValue(ctx, basename_val);
@@ -35691,8 +35696,8 @@ int JS_FinishDynamicImport(JSContext *ctx, JSValue token, JSValue promise,
     args[0] = token;
     args[1] = promise;
     args[2] = exception;
-    ret = JS_EnqueueJob(ctx, js_finish_dynamic_import_job, countof(args),
-                        vc(args));
+    ret = js_enqueue_job(ctx, js_finish_dynamic_import_job, countof(args),
+                         vc(args), ctx->rt->execution_scope);
     if (ret < 0) {
         failure = JS_GetException(ctx);
         if (JS_IsException(promise)) {
@@ -35724,6 +35729,7 @@ static void js_set_module_evaluated(JSContext *ctx, JSModuleDef *m)
      * that will never notify again, so its promise never settles. */
     m->async_evaluation = false;
     m->status = JS_MODULE_STATUS_EVALUATED;
+    js_execution_node_free(ctx->rt, &m->execution);
     if (!JS_IsUndefined(m->promise)) {
         JSValue ret_val;
         assert(m->cycle_root == m);
@@ -35826,6 +35832,8 @@ static JSModuleDef *js_find_module_by_callback_token(JSContext *ctx,
 static JSValue js_async_module_execution_rejected_internal(
     JSContext *ctx, JSModuleDef *module, JSValueConst error)
 {
+    JSValue exception = JS_UNDEFINED;
+    bool has_exception = false;
     int i;
 
     if (js_check_stack_overflow(ctx->rt, 0))
@@ -35843,13 +35851,17 @@ static JSValue js_async_module_execution_rejected_internal(
     module->eval_has_exception = true;
     module->eval_exception = js_dup(error);
     module->status = JS_MODULE_STATUS_EVALUATED;
+    js_execution_node_free(ctx->rt, &module->execution);
 
     for(i = 0; i < module->async_parent_modules_count; i++) {
         JSModuleDef *m = module->async_parent_modules[i];
         JSValue ret = js_async_module_execution_rejected_internal(ctx, m,
                                                                   error);
-        if (JS_IsException(ret))
-            return ret;
+        if (JS_IsException(ret)) {
+            exception = JS_GetException(ctx);
+            has_exception = true;
+            break;
+        }
     }
 
     if (!JS_IsUndefined(module->promise)) {
@@ -35859,6 +35871,8 @@ static JSValue js_async_module_execution_rejected_internal(
                           1, &error);
         JS_FreeValue(ctx, ret_val);
     }
+    if (has_exception)
+        return JS_Throw(ctx, exception);
     return JS_UNDEFINED;
 }
 
@@ -35958,9 +35972,11 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
     JSValue promise = JS_UNDEFINED, token = JS_UNDEFINED;
     JSValue resolve_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
     JSValue ret_val;
-    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt, NULL);
+    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt,
+                                                     m->execution.scope);
 
     promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
+    JS_SetExecutionScope(ctx->rt, NULL);
     if (JS_IsException(promise))
         goto fail;
     token = js_get_module_callback_token(ctx, m);
@@ -35998,16 +36014,21 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
 static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
                                   JSValue *pvalue)
 {
-    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt, NULL);
+    JSExecutionScope *previous = JS_SetExecutionScope(ctx->rt,
+                                                     m->execution.scope);
     if (m->init_func) {
+        int ret;
         /* C module init : no asynchronous execution */
-        if (m->init_func(ctx, m) < 0)
+        ret = m->init_func(ctx, m);
+        JS_SetExecutionScope(ctx->rt, NULL);
+        if (ret < 0)
             goto fail;
     } else {
         JSValue promise;
         JSPromiseStateEnum state;
 
         promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
+        JS_SetExecutionScope(ctx->rt, NULL);
         if (JS_IsException(promise))
             goto fail;
         state = JS_PromiseState(ctx, promise);
@@ -36038,6 +36059,7 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
 /* spec: InnerModuleEvaluation. Return (index, JS_UNDEFINED) or (-1,
    exception) */
 static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
+                                      JSExecutionScope *scope,
                                       int index, JSModuleDef **pstack_top,
                                       JSValue *pvalue)
 {
@@ -36074,6 +36096,7 @@ static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
     assert(m->status == JS_MODULE_STATUS_LINKED);
 
     m->status = JS_MODULE_STATUS_EVALUATING;
+    js_execution_node_init(&m->execution, scope, JS_EXECUTION_NODE_MODULE);
     m->dfs_index = index;
     m->dfs_ancestor_index = index;
     m->pending_async_dependencies = 0;
@@ -36085,7 +36108,8 @@ static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         m1 = rme->module;
-        index = js_inner_module_evaluation(ctx, m1, index, pstack_top, pvalue);
+        index = js_inner_module_evaluation(ctx, m1, scope, index, pstack_top,
+                                            pvalue);
         if (index < 0)
             return -1;
         assert(m1->status == JS_MODULE_STATUS_EVALUATING ||
@@ -36140,6 +36164,7 @@ static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
             *pstack_top = m1->stack_prev;
             if (!m1->async_evaluation) {
                 m1->status = JS_MODULE_STATUS_EVALUATED;
+                js_execution_node_free(ctx->rt, &m1->execution);
             } else {
                 m1->status = JS_MODULE_STATUS_EVALUATING_ASYNC;
             }
@@ -36179,13 +36204,15 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     }
 
     stack_top = NULL;
-    if (js_inner_module_evaluation(ctx, m, 0, &stack_top, &result) < 0) {
+    if (js_inner_module_evaluation(ctx, m, previous, 0, &stack_top,
+                                   &result) < 0) {
         while (stack_top != NULL) {
             m1 = stack_top;
             assert(m1->status == JS_MODULE_STATUS_EVALUATING);
             m1->status = JS_MODULE_STATUS_EVALUATED;
             m1->eval_has_exception = true;
             m1->eval_exception = js_dup(result);
+            js_execution_node_free(ctx->rt, &m1->execution);
             m1->cycle_root = m; /* spec bug: should be present */
             stack_top = m1->stack_prev;
         }
@@ -60570,6 +60597,8 @@ int JS_CancelExecutionScope(JSContext *ctx, JSExecutionScope *scope,
 {
     JSRuntime *rt = ctx->rt;
     JSExecutionScope *previous;
+    JSValue exception = JS_UNDEFINED;
+    bool has_exception = false;
 
     if (!scope || scope->cancelled)
         return 0;
@@ -60580,8 +60609,35 @@ int JS_CancelExecutionScope(JSContext *ctx, JSExecutionScope *scope,
     while (!list_empty(&scope->nodes)) {
         JSExecutionNode *node = list_entry(scope->nodes.next,
                                            JSExecutionNode, link);
-        js_execution_node_unlink(node);
+        if (node->kind != JS_EXECUTION_NODE_MODULE)
+            js_execution_node_unlink(node);
         switch (node->kind) {
+        case JS_EXECUTION_NODE_MODULE: {
+            JSModuleDef *module = container_of(node, JSModuleDef, execution);
+            JSContext *module_ctx = JS_DupContext(module->owner_ctx);
+            JSValue ret = js_async_module_execution_rejected_internal(
+                module_ctx, module, reason);
+            if (JS_IsException(ret)) {
+                JSValue error = JS_GetException(module_ctx);
+                if (!has_exception) {
+                    exception = error;
+                    has_exception = true;
+                } else {
+                    JS_FreeValue(module_ctx, error);
+                }
+                if (module->status != JS_MODULE_STATUS_EVALUATED) {
+                    module->eval_has_exception = true;
+                    module->eval_exception = js_dup(reason);
+                    module->status = JS_MODULE_STATUS_EVALUATED;
+                }
+                js_execution_node_free(rt, &module->execution);
+                js_cancel_promise(module_ctx, module->resolving_funcs[1],
+                                    reason);
+            }
+            JS_FreeValue(module_ctx, ret);
+            JS_FreeContext(module_ctx);
+            break;
+        }
         case JS_EXECUTION_NODE_ASYNC_FUNCTION: {
             JSAsyncFunctionData *function = container_of(node,
                                                          JSAsyncFunctionData,
@@ -60630,6 +60686,8 @@ int JS_CancelExecutionScope(JSContext *ctx, JSExecutionScope *scope,
     rt->execution_scope_cancel_depth--;
     JS_SetExecutionScope(rt, previous);
     JS_FreeExecutionScope(rt, scope);
+    if (has_exception)
+        JS_Throw(ctx, exception);
     return JS_HasException(ctx) ? -1 : 0;
 }
 
