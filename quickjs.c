@@ -32277,20 +32277,7 @@ static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
                                 JSAtom module_name, JSValueConst attributes)
 {
     JSReqModuleEntry *rme;
-    int i, eq;
-
-    /* no need to add the module request if an equivalent one (same
-       specifier and same import attributes) is already present */
-    for(i = 0; i < m->req_module_entries_count; i++) {
-        rme = &m->req_module_entries[i];
-        if (rme->module_name == module_name) {
-            eq = js_module_attributes_equal(ctx, rme->attributes, attributes);
-            if (eq < 0)
-                return -1;
-            if (eq)
-                return i;
-        }
-    }
+    int i;
 
     if (js_resize_array(ctx, (void **)&m->req_module_entries,
                         sizeof(JSReqModuleEntry),
