@@ -984,6 +984,7 @@ typedef struct JSFunctionBytecode {
     int cpool_count;
     JSContext *realm; /* function realm */
     JSValue *cpool; /* constant pool (self pointer) */
+    JSAtom import_referrer;
     JSAtom filename;
     int line_num;
     int col_num;
@@ -1813,7 +1814,7 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
                                JS_MarkFunc *mark_func);
 static JSValue js_import_meta(JSContext *ctx);
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
-                                 JSValueConst options);
+                                 JSValueConst options, JSAtom basename);
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
 static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical);
 static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
@@ -20370,7 +20371,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val;
                 sf->cur_pc = pc;
-                val = js_dynamic_import(ctx, sp[-2], sp[-1]);
+                val = js_dynamic_import(ctx, sp[-2], sp[-1],
+                                        b->import_referrer != JS_ATOM_NULL ?
+                                        b->import_referrer : b->filename);
                 if (JS_IsException(val))
                     goto exception;
                 JS_FreeValue(ctx, sp[-2]);
@@ -24081,6 +24084,7 @@ typedef struct JSFunctionDef {
     int col_number_last;
 
     /* pc2line table */
+    JSAtom import_referrer;
     JSAtom filename;
     int line_num;
     int col_num;
@@ -35239,6 +35243,28 @@ JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
     return JS_DupAtom(ctx, b->filename);
 }
 
+#ifndef QJS_DISABLE_PARSER
+static JSAtom js_get_import_referrer(JSContext *ctx)
+{
+    JSStackFrame *frame;
+    JSObject *function;
+    JSFunctionBytecode *bytecode;
+
+    for (frame = ctx->rt->current_stack_frame; frame;
+         frame = frame->prev_frame) {
+        if (JS_VALUE_GET_TAG(frame->cur_func) != JS_TAG_OBJECT)
+            continue;
+        function = JS_VALUE_GET_OBJ(frame->cur_func);
+        if (!js_class_has_bytecode(function->class_id))
+            continue;
+        bytecode = function->u.func.function_bytecode;
+        return JS_DupAtom(ctx, bytecode->import_referrer != JS_ATOM_NULL ?
+                          bytecode->import_referrer : bytecode->filename);
+    }
+    return JS_ATOM_NULL;
+}
+#endif
+
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m)
 {
     if (js_check_module_public(ctx, m) < 0)
@@ -35507,21 +35533,18 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
 }
 
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
-                                 JSValueConst options)
+                                 JSValueConst options, JSAtom basename)
 {
-    JSAtom basename;
     JSValue promise, resolving_funcs[2], basename_val;
     JSValue err = JS_UNDEFINED;
     JSValue specifier_str = JS_UNDEFINED, attributes = JS_UNDEFINED;
     JSValue attributes_obj = JS_UNDEFINED;
     JSValue args[5];
 
-    basename = JS_GetScriptOrModuleName(ctx, 0);
     if (basename == JS_ATOM_NULL)
         basename_val = JS_NULL;
     else
         basename_val = JS_AtomToValue(ctx, basename);
-    JS_FreeAtom(ctx, basename);
     if (JS_IsException(basename_val))
         return basename_val;
 
@@ -36783,6 +36806,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
         list_add_tail(&fd->link, &parent->child_list);
         fd->is_strict_mode = parent->is_strict_mode;
         fd->parent_scope_level = parent->scope_level;
+        fd->import_referrer = JS_DupAtom(ctx, parent->import_referrer);
     }
 
     fd->is_eval = is_eval;
@@ -36915,6 +36939,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
 
+    JS_FreeAtom(ctx, fd->import_referrer);
     JS_FreeAtom(ctx, fd->filename);
     dbuf_free(&fd->pc2line);
 
@@ -41066,6 +41091,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* XXX: source and pc2line info should be packed at the end of the
        JSFunctionBytecode structure, avoiding allocation overhead
      */
+    b->import_referrer = fd->import_referrer;
     b->filename = fd->filename;
     b->line_num = fd->line_num;
     b->col_num = fd->col_num;
@@ -41146,6 +41172,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JS_FreeContext(b->realm);
 
     JS_FreeAtomRT(rt, b->func_name);
+    JS_FreeAtomRT(rt, b->import_referrer);
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
@@ -42235,6 +42262,8 @@ static JSValue js_eval_internal_with_host_bindings(JSContext *ctx,
     fd = js_new_function_def(ctx, NULL, true, false, filename, line, 1);
     if (!fd)
         goto fail1;
+    if (eval_type == JS_EVAL_TYPE_DIRECT || eval_type == JS_EVAL_TYPE_INDIRECT)
+        fd->import_referrer = js_get_import_referrer(ctx);
     s->cur_func = fd;
     fd->eval_type = eval_type;
     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
@@ -42671,7 +42700,7 @@ typedef enum BCTagEnum {
     BC_TAG_ARRAY_BUFFER_TRANSFER,
 } BCTagEnum;
 
-#define BC_VERSION 31
+#define BC_VERSION 32
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -42977,6 +43006,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     bc_put_u16(s, flags);
     bc_put_u8(s, b->is_strict_mode);
     bc_put_atom(s, b->func_name);
+    bc_put_atom(s, b->import_referrer != JS_ATOM_NULL ?
+                b->import_referrer : b->filename);
 
     bc_put_leb128(s, b->arg_count);
     bc_put_leb128(s, b->var_count);
@@ -44224,6 +44255,8 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc.is_strict_mode = (v8 > 0);
     if (bc_get_atom(s, &bc.func_name))
         goto fail;
+    if (bc_get_atom(s, &bc.import_referrer))
+        goto fail;
     if (bc_get_leb128_u16(s, &bc.arg_count))
         goto fail;
     if (bc_get_leb128_u16(s, &bc.var_count))
@@ -44259,6 +44292,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     memcpy(b, &bc, sizeof(*b));
     bc.func_name = JS_ATOM_NULL;
+    bc.import_referrer = JS_ATOM_NULL;
     JS_REF_COUNT(b) = 1;
     if (local_count != 0) {
         b->vardefs = (void *)((uint8_t*)b + vardefs_offset);
@@ -44421,7 +44455,9 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "}\n");
 
  nodebug:
-    if (s->module_transaction && b->filename != s->expected_module_name) {
+    if (s->module_transaction &&
+        (b->filename != s->expected_module_name ||
+         b->import_referrer != s->expected_module_name)) {
         JS_ThrowTypeError(ctx, "staged bytecode filename mismatch");
         goto fail;
     }
@@ -44430,6 +44466,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
  fail:
     JS_FreeAtom(ctx, bc.func_name);
+    JS_FreeAtom(ctx, bc.import_referrer);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
 }
