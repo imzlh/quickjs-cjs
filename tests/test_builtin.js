@@ -1327,6 +1327,20 @@ function test_proxy_iter()
     assert(a[1], "y");
 }
 
+function test_proxy_define_property()
+{
+    const target = Object.seal({ x: 1 });
+    const proxy = new Proxy(target, { defineProperty: Reflect.defineProperty });
+    proxy.x = 2;
+    assert(target.x, 2);
+    assert(Reflect.defineProperty(proxy, "x", { value: 3, writable: true }), true);
+
+    const unchanged = new Proxy(target, { defineProperty: () => true });
+    assertThrows(TypeError, () => Reflect.defineProperty(unchanged, "x", { writable: false }));
+    assert(Reflect.defineProperty(proxy, "x", { writable: false }), true);
+    assertThrows(TypeError, () => Reflect.defineProperty(unchanged, "x", { value: 4 }));
+}
+
 function test_proxy_own_keys_huge_length()
 {
     for (const length of [0x20000000, 0x40000000, 0xfffffffe, 0xffffffff]) {
@@ -1461,6 +1475,7 @@ test_set();
 test_weak_set();
 test_generator();
 test_proxy_iter();
+test_proxy_define_property();
 test_proxy_own_keys_huge_length();
 test_proxy_is_array();
 test_finalization_registry();
